@@ -1,5 +1,5 @@
 //! Pipeline run detail: stage summary, timeline, log reader, trigger and cancel actions. The
-//! triage overview and inspector live in `pipeline_view.rs`; both share explicit `State` writes.
+//! triage overview lives in `pipeline_view.rs`; both share explicit `State` writes.
 
 use std::rc::Rc;
 
@@ -650,8 +650,8 @@ fn evidence_attention(detail: Option<&RunDetail>) -> (usize, Option<String>) {
     (count, Some(format!("Show evidence: {}", parts.join(", "))))
 }
 
-/// The Evidence tab body: pending approvals, tests and artifacts without duplicating the
-/// overview inspector. An empty tab says what the run would show here.
+/// The Evidence tab body: pending approvals, tests and artifacts. An empty tab says what the
+/// run would show here.
 fn evidence_panel(k: &Kit, view: &RunView, compact: bool) -> El {
     let detail = view.detail.as_ref();
     let mut body = col().w_full().gap(10.0);

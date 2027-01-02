@@ -751,12 +751,10 @@ impl PullRequest {
         self.status.eq_ignore_ascii_case("completed")
     }
 
+    /// Whether the signed-in user authored this pull request. Matches the author's unique name
+    /// or display name case-insensitively, and never matches missing identities.
     pub fn is_mine(&self, me: Option<&Me>) -> bool {
-        me.is_some_and(|me| {
-            let mine = me.unique_name.to_ascii_lowercase();
-            self.author_unique.to_ascii_lowercase() == mine
-                || self.author.eq_ignore_ascii_case(&me.display_name)
-        })
+        me.is_some_and(|me| me.matches_name(&self.author_unique) || me.matches_name(&self.author))
     }
 
     /// Group-aware variant: `is_group_member` answers whether the signed-in user is a member of
@@ -1097,6 +1095,12 @@ impl PipelineRun {
         self.result.eq_ignore_ascii_case("succeeded")
     }
 
+    /// Whether the signed-in user triggered this run. Azure DevOps reports `requestedBy` as a
+    /// display name or unique name, so both are matched case-insensitively.
+    pub fn requested_by_me(&self, me: Option<&Me>) -> bool {
+        me.is_some_and(|me| me.matches_name(&self.requested_by))
+    }
+
     pub fn duration(&self) -> String {
         let Some(start) = self.start_time.as_deref().and_then(parse_time) else {
             return "—".to_string();
@@ -1249,6 +1253,16 @@ impl ApprovalIdentity {
     pub fn is_empty(&self) -> bool {
         self.label().is_empty()
     }
+
+    /// Whether this assigned approver is the signed-in user. Azure DevOps returns an identity id
+    /// and both display and unique names; match whichever fields are present.
+    pub fn matches_me(&self, me: &Me) -> bool {
+        let me_id = me.id.trim();
+        let id_match = !me_id.is_empty()
+            && !self.id.trim().is_empty()
+            && self.id.trim().eq_ignore_ascii_case(me_id);
+        id_match || me.matches_name(&self.unique_name) || me.matches_name(&self.display_name)
+    }
 }
 
 /// One approval step from Azure DevOps' Pipelines Approvals API (`steps` expansion).
@@ -1309,6 +1323,35 @@ impl PipelineApproval {
     pub fn is_pending(&self) -> bool {
         self.status.eq_ignore_ascii_case("pending")
             || self.status.eq_ignore_ascii_case("uninitiated")
+    }
+
+    /// Whether any step names an assigned approver.
+    pub fn has_assigned_approvers(&self) -> bool {
+        self.steps
+            .iter()
+            .any(|step| !step.assigned_approver.is_empty())
+    }
+
+    /// Whether any assigned approver is the signed-in user.
+    pub fn assigned_to_me(&self, me: &Me) -> bool {
+        self.steps
+            .iter()
+            .any(|step| step.assigned_approver.matches_me(me))
+    }
+
+    /// Whether this approval belongs to the signed-in user's attention and notifications.
+    /// Explicit assigned approvers take precedence, so another person's approval never counts
+    /// just because the signed-in user triggered the run. Only approvals with no assigned
+    /// approver fall back to the run requester.
+    pub fn concerns_me(&self, run: &PipelineRun, me: Option<&Me>) -> bool {
+        let Some(me) = me.filter(|me| me.is_known()) else {
+            return false;
+        };
+        if self.has_assigned_approvers() {
+            self.assigned_to_me(me)
+        } else {
+            run.requested_by_me(Some(me))
+        }
     }
 
     /// Assigned approver display names in step order, without duplicates or empties.
@@ -1686,6 +1729,29 @@ pub struct Me {
     pub id: String,
     pub display_name: String,
     pub unique_name: String,
+}
+
+impl Me {
+    /// Whether any identity field is present. Incomplete cached environment probes must not be
+    /// treated as a signed-in user when matching ownership.
+    pub fn is_known(&self) -> bool {
+        !self.id.trim().is_empty()
+            || !self.display_name.trim().is_empty()
+            || !self.unique_name.trim().is_empty()
+    }
+
+    /// Whether a display name, unique name or email equals this user's display or unique name,
+    /// ignoring case and surrounding whitespace. Empty values never match.
+    pub fn matches_name(&self, value: &str) -> bool {
+        let value = value.trim();
+        if value.is_empty() {
+            return false;
+        }
+        let display = self.display_name.trim();
+        let unique = self.unique_name.trim();
+        (!display.is_empty() && value.eq_ignore_ascii_case(display))
+            || (!unique.is_empty() && value.eq_ignore_ascii_case(unique))
+    }
 }
 
 /// The result of probing the local Azure CLI for installation and sign-in state.
@@ -2812,5 +2878,88 @@ mod tests {
             .remove("build_uri");
         let run: PipelineRun = serde_json::from_value(run_json).expect("older cached run JSON");
         assert!(run.build_uri.is_empty());
+    }
+
+    #[test]
+    fn ownership_helpers_match_case_insensitively_and_ignore_empty_identities() {
+        let me = Me {
+            id: "id-alex".into(),
+            display_name: "Alex Morgan".into(),
+            unique_name: "alex@contoso.com".into(),
+        };
+        let pr = sample_pr();
+        assert!(pr.is_mine(Some(&me)));
+        let by_display = PullRequest {
+            author: " alex morgan ".into(),
+            author_unique: String::new(),
+            ..pr.clone()
+        };
+        assert!(by_display.is_mine(Some(&me)));
+        let other = PullRequest {
+            author: "Marta Kovač".into(),
+            author_unique: "marta.kovac@contoso.com".into(),
+            ..pr.clone()
+        };
+        assert!(!other.is_mine(Some(&me)));
+        assert!(!other.is_mine(None));
+        assert!(!PullRequest::default().is_mine(Some(&Me::default())));
+
+        let run = PipelineRun {
+            requested_by: " ALEX@CONTOSO.COM ".into(),
+            ..PipelineRun::default()
+        };
+        assert!(run.requested_by_me(Some(&me)));
+        assert!(!run.requested_by_me(None));
+        assert!(!run.requested_by_me(Some(&Me::default())));
+        assert!(
+            !PipelineRun {
+                requested_by: "Sam Okafor".into(),
+                ..PipelineRun::default()
+            }
+            .requested_by_me(Some(&me))
+        );
+
+        let assigned_me = PipelineApproval {
+            id: "a".into(),
+            status: "pending".into(),
+            steps: vec![ApprovalStep {
+                assigned_approver: ApprovalIdentity {
+                    id: "ID-ALEX".into(),
+                    display_name: String::new(),
+                    unique_name: String::new(),
+                },
+                ..ApprovalStep::default()
+            }],
+            ..PipelineApproval::default()
+        };
+        assert!(assigned_me.has_assigned_approvers());
+        assert!(assigned_me.concerns_me(&run, Some(&me)));
+        let assigned_other = PipelineApproval {
+            id: "b".into(),
+            status: "pending".into(),
+            steps: vec![ApprovalStep {
+                assigned_approver: ApprovalIdentity {
+                    id: "id-sam".into(),
+                    display_name: "Sam Okafor".into(),
+                    unique_name: "sam.okafor@contoso.com".into(),
+                },
+                ..ApprovalStep::default()
+            }],
+            ..PipelineApproval::default()
+        };
+        assert!(!assigned_other.concerns_me(&run, Some(&me)));
+        let unassigned = PipelineApproval {
+            id: "c".into(),
+            status: "pending".into(),
+            ..PipelineApproval::default()
+        };
+        assert!(!unassigned.has_assigned_approvers());
+        assert!(unassigned.concerns_me(&run, Some(&me)));
+        let other_run = PipelineRun {
+            requested_by: "Sam Okafor".into(),
+            ..PipelineRun::default()
+        };
+        assert!(!unassigned.concerns_me(&other_run, Some(&me)));
+        assert!(!unassigned.concerns_me(&run, None));
     }
 }

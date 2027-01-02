@@ -4117,21 +4117,9 @@ fn branches_body(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState) -> 
                 )
                 .key("repo-branches-filter-empty");
             }
-            let entries = s.branch_picker_entries(&repo.org_url, &repo.project, &repo.name);
-            let by_name: std::collections::HashMap<&str, &crate::state::BranchEntry> = entries
-                .iter()
-                .map(|entry| (entry.name.trim(), entry))
-                .collect();
             let mut list = focus_list(col().w_full().gap(1.0), "Branches");
             for name in rows {
-                list = list.child(branch_row(
-                    s,
-                    k,
-                    repo,
-                    state,
-                    name,
-                    by_name.get(name.trim()).copied(),
-                ));
+                list = list.child(branch_row(s, k, repo, state, name));
             }
             let mut body = col()
                 .w_full()
@@ -4190,19 +4178,12 @@ fn branch_retry(k: &Kit, repo: &Repo) -> El {
         .key("repo-branches-retry")
 }
 
-fn branch_row(
-    s: &State,
-    k: &Kit,
-    repo: &Repo,
-    state: &RepoBranchesState,
-    name: &String,
-    entry: Option<&crate::state::BranchEntry>,
-) -> El {
+fn branch_row(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState, name: &String) -> El {
     let stats = state.stats.get(name);
     let failed = state.stats_failed.contains(name);
     let is_default =
         name == &repo.default_branch || stats.is_some_and(|stats| stats.is_base_version);
-    let is_protected = entry.is_some_and(|entry| entry.is_protected);
+    let is_protected = state.is_protected(name);
     let author = stats
         .map(|stats| stats.author.clone())
         .filter(|author| !author.trim().is_empty());
@@ -4910,14 +4891,23 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
     );
     card = card.child(filters);
 
-    let first_page_loading = s.repo_pr_filter.history_statuses().iter().any(|status| {
-        s.repo_pr_history
-            .track(*status)
-            .is_some_and(|track| track.loading && !track.loaded)
-    });
-    let open_loading = s.repo_pr_filter.includes(RepoPrStatus::Open)
-        && s.repo_pr_history.scope == repo.key()
-        && s.repo_pr_history.open.loading;
+    let rows_empty = |status: RepoPrStatus| {
+        sections
+            .iter()
+            .find(|(candidate, _)| *candidate == status)
+            .is_none_or(|(_, rows)| rows.is_empty())
+    };
+    let first_page_loading = s
+        .repo_pr_filter
+        .statuses()
+        .iter()
+        .any(|status| rows_empty(*status) && repo_pr_track_first_page(s, repo, *status));
+    let any_loading = s.repo_pr_history.scope == repo.key()
+        && s.repo_pr_filter.statuses().iter().any(|status| {
+            s.repo_pr_history
+                .track(*status)
+                .is_some_and(|track| track.loading)
+        });
     let open_error = (s.repo_pr_history.scope == repo.key())
         .then_some(s.repo_pr_history.open.error.as_deref())
         .flatten();
@@ -4932,7 +4922,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         })
         .or(open_error);
 
-    let content = if visible || first_page_loading || open_loading {
+    let content = if visible || first_page_loading || any_loading {
         let mut list = focus_list(
             col().w_full().gap(8.0).key("repo-pr-queue"),
             "Repository pull requests",
@@ -4940,7 +4930,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
         let mut first = true;
         for (status, rows) in &sections {
             let open_footer = (*status == RepoPrStatus::Open)
-                .then(|| repo_pr_open_footer(s, k, repo))
+                .then(|| repo_pr_open_footer(s, k, repo, !rows.is_empty()))
                 .flatten();
             if rows.is_empty() && open_footer.is_none() {
                 continue;
@@ -4957,9 +4947,10 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
             }
         }
         if first_page_loading {
-            list = list
-                .child(divider(k))
-                .child(repo_pr_history_loading_row(s, k));
+            if !first {
+                list = list.child(divider(k));
+            }
+            list = list.child(repo_pr_history_loading_row(s, k));
         }
         if let Some(footer) = repo_pr_history_footer(s, k) {
             list = list.child(footer);
@@ -4994,7 +4985,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
                     text(if filtered {
                         "No pull requests match this filter.".to_string()
                     } else {
-                        repo_pr_empty_text(s, repo)
+                        repo_pr_empty_text(s)
                     })
                     .font(k.ty.ui)
                     .color(k.c.text_muted)
@@ -5065,61 +5056,46 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
     highlight_filter_matches(card, k, &queries, "filter-hit-repo-pr-queue")
 }
 
-/// Calm empty-state copy for the active filter. Closed states distinguish "nothing loaded yet"
-/// from "nothing left to load" instead of claiming the queue has no pull requests.
-fn repo_pr_empty_text(s: &State, repo: &Repo) -> String {
-    match s.repo_pr_filter {
-        RepoPrFilter::Open => {
-            if repo_pr_open_exhausted(s, repo) {
-                "No open pull requests for this repository yet.".into()
-            } else {
-                "Open pull requests have not been fully loaded yet.".into()
-            }
-        }
-        RepoPrFilter::Merged => {
-            if repo_pr_history_exhausted(s) {
-                "No merged pull requests for this repository.".into()
-            } else {
-                "Merged history has not been loaded yet.".into()
-            }
-        }
-        RepoPrFilter::Abandoned => {
-            if repo_pr_history_exhausted(s) {
-                "No abandoned pull requests for this repository.".into()
-            } else {
-                "Abandoned history has not been loaded yet.".into()
-            }
-        }
-        RepoPrFilter::All => {
-            if repo_pr_history_exhausted(s) && repo_pr_open_exhausted(s, repo) {
-                "No pull requests for this repository.".into()
-            } else {
-                "No pull requests loaded yet.".into()
-            }
-        }
+/// Whether a visible status stream still needs its first page rendered. This is read-only: the
+/// entry/poll actions start the worker, while a frame that has not polled yet still shows the
+/// same calm loading state instead of an empty-queue message.
+fn repo_pr_track_first_page(s: &State, repo: &Repo, status: RepoPrStatus) -> bool {
+    if !s.repo_pr_filter.includes(status) {
+        return false;
     }
+    if s.repo_pr_history.scope != repo.key() {
+        return true;
+    }
+    s.repo_pr_history.track(status).is_some_and(|track| {
+        track.error.is_none() && !track.loaded && (track.loading || !track.exhausted)
+    })
 }
 
-/// Whether the repository-scoped open track has reached its real end.
-fn repo_pr_open_exhausted(s: &State, repo: &Repo) -> bool {
-    s.repo_pr_history.scope == repo.key() && s.repo_pr_history.open.exhausted
-}
-
-fn repo_pr_history_exhausted(s: &State) -> bool {
-    let statuses = s.repo_pr_filter.history_statuses();
-    !statuses.is_empty()
-        && statuses.iter().all(|status| {
-            s.repo_pr_history
-                .track(*status)
-                .is_some_and(|track| track.exhausted)
-        })
+/// Calm empty-state copy for the active filter after its streams have settled.
+fn repo_pr_empty_text(s: &State) -> String {
+    match s.repo_pr_filter {
+        RepoPrFilter::Open => "No open pull requests for this repository yet.".into(),
+        RepoPrFilter::Merged => "No merged pull requests for this repository.".into(),
+        RepoPrFilter::Abandoned => "No abandoned pull requests for this repository.".into(),
+        RepoPrFilter::All => "No pull requests for this repository.".into(),
+    }
 }
 
 fn repo_pr_history_label(s: &State) -> &'static str {
     match s.repo_pr_filter {
+        RepoPrFilter::Open => "open",
         RepoPrFilter::Merged => "merged",
         RepoPrFilter::Abandoned => "abandoned",
-        _ => "closed",
+        RepoPrFilter::All => "",
+    }
+}
+
+fn repo_pr_loading_copy(s: &State) -> String {
+    let label = repo_pr_history_label(s);
+    if label.is_empty() {
+        "Loading pull requests…".into()
+    } else {
+        format!("Loading {label} pull requests…")
     }
 }
 
@@ -5132,12 +5108,9 @@ fn repo_pr_history_loading_row(s: &State, k: &Kit) -> El {
         .center_y()
         .child(Spinner::new().size(12.0).build(k))
         .child(
-            text(format!(
-                "Loading {} pull requests…",
-                repo_pr_history_label(s)
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_muted),
+            text(repo_pr_loading_copy(s))
+                .font(k.ty.small)
+                .color(k.c.text_muted),
         )
 }
 
@@ -5155,7 +5128,9 @@ fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
     if tracks.is_empty() {
         return None;
     }
-    let loading = tracks.iter().any(|track| track.loading);
+    let loading = tracks
+        .iter()
+        .any(|track| track.loading && (track.loaded || !track.rows.is_empty()));
     let error = tracks.iter().find_map(|track| track.error.as_deref());
     if loading {
         return Some(
@@ -5168,13 +5143,10 @@ fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
                 .center_y()
                 .child(Spinner::new().size(12.0).build(k))
                 .child(
-                    text(format!(
-                        "Loading {} pull requests…",
-                        repo_pr_history_label(s)
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .key("repo-pr-history-loading"),
+                    text(repo_pr_loading_copy(s))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key("repo-pr-history-loading"),
                 ),
         );
     }
@@ -5206,7 +5178,8 @@ fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
 }
 
 /// Subtle loading or retry row for the repository-scoped open queue; nothing when exhausted.
-fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
+/// The first page with no rows uses the shared loading row above instead of a footer.
+fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo, rows_present: bool) -> Option<El> {
     if !s.repo_pr_filter.includes(RepoPrStatus::Open) {
         return None;
     }
@@ -5215,6 +5188,10 @@ fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
     let loading = track.is_some_and(|track| track.loading);
     let error = track.and_then(|track| track.error.as_deref());
     if loading {
+        let track = track.expect("scoped open track");
+        if !rows_present && !track.loaded {
+            return None;
+        }
         return Some(
             row()
                 .key("repo-pr-open-footer")
@@ -5225,14 +5202,19 @@ fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
                 .center_y()
                 .child(Spinner::new().size(12.0).build(k))
                 .child(
-                    text("Loading more open pull requests…")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .key("repo-pr-open-loading"),
+                    text(if track.loaded {
+                        "Loading more open pull requests…"
+                    } else {
+                        "Loading open pull requests…"
+                    })
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("repo-pr-open-loading"),
                 ),
         );
     }
     error.map(|error| {
+        let loaded = track.is_some_and(|track| track.loaded);
         row()
             .key("repo-pr-open-footer")
             .w_full()
@@ -5242,11 +5224,15 @@ fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
             .center_y()
             .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
             .child(
-                text("Couldn't load more open pull requests.")
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .key("repo-pr-open-error")
-                    .help(error.to_string()),
+                text(if loaded {
+                    "Couldn't load more open pull requests."
+                } else {
+                    "Couldn't load open pull requests."
+                })
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .key("repo-pr-open-error")
+                .help(error.to_string()),
             )
             .child(
                 Button::new("Retry")

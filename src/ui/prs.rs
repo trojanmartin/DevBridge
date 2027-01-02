@@ -949,10 +949,7 @@ fn pr_views_trigger(s: &State, k: &Kit) -> El {
 }
 
 /// One saved-view chip. The star/check glyph marks the preset that exactly matches the current
-/// inbox; one press on the chip body applies that view in place. The nested `⋯` button (or a
-/// secondary click anywhere on the chip) opens the management menu without applying it, so a
-/// saved view can be renamed, refreshed from the current filters, reordered or deleted right
-/// where it lives while the Views panel keeps saving and deleting.
+/// inbox; one press applies that view in place. Management lives in the Views panel.
 fn pr_saved_view_chip(
     s: &State,
     k: &Kit,
@@ -960,7 +957,6 @@ fn pr_saved_view_chip(
     preset: &crate::state::PrFilterPreset,
 ) -> El {
     let active = s.pr_preset_matches(preset);
-    let renaming = s.pr_preset_renaming(index);
     let name = preset.name.clone();
     let summary = pr_preset_summary(preset);
     let fg = if active {
@@ -968,106 +964,50 @@ fn pr_saved_view_chip(
     } else {
         k.c.text_muted
     };
-    let manage_help = if renaming {
-        "Finish or cancel renaming this saved view"
-    } else {
-        "Rename, update with the current filters, reorder or delete this saved view"
-    };
-    let more_key = format!("pr-saved-view-more-{index}");
-    let more = k
-        .interactive(
-            row()
-                .size(22.0, 22.0)
-                .center()
-                .radius(11.0)
-                .hover(k.c.hover)
-                .child(icon(&icons::MORE, 12.0).color(fg)),
-        )
-        .key(more_key)
-        .role("button")
-        .label(format!("Manage saved view {name}"))
-        .help(manage_help)
-        .focusable(true)
-        .focus_fill(k.c.hover)
-        .focus_ring(2.0, -1.0, k.c.border_focus)
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-            s.open_pr_preset_menu(index);
-            tx.focus_when_shown("pr-saved-view-menu-rename", true);
-        })
-        .on_key(
-            move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
-                if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ") {
-                    s.open_pr_preset_menu(index);
-                    tx.focus_when_shown("pr-saved-view-menu-rename", true);
-                    true
+    k.interactive(
+        row()
+            .h(26.0)
+            .px(9.0)
+            .gap(5.0)
+            .center()
+            .radius(13.0)
+            .border(
+                1.0,
+                if active {
+                    k.c.border_active
                 } else {
-                    false
-                }
-            },
-        );
-    let apply = k
-        .interactive(
-            row()
-                .h(26.0)
-                .px(9.0)
-                .gap(5.0)
-                .center()
-                .radius(13.0)
-                .border(
-                    1.0,
-                    if renaming {
-                        k.c.border_focus
-                    } else if active {
-                        k.c.border_active
-                    } else {
-                        k.c.border_base
-                    },
-                )
-                .fill(if active {
-                    k.c.bg_accent.alpha(0.16)
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(k.c.hover)
-                .child(icon(if active { &icons::CHECK } else { &icons::STAR }, 11.0).color(fg))
-                .child(
-                    text(name.clone())
-                        .font(k.ty.small_medium)
-                        .color(fg)
-                        .truncate()
-                        .max_w(170.0)
-                        .key(format!("pr-saved-view-{index}-label"))
-                        .help_when_truncated(name.clone()),
-                ),
-        )
-        .key(format!("pr-saved-view-{index}"))
-        .role("button")
-        .label(format!("Apply saved view {name}"))
-        .help(summary)
-        .focusable(true)
-        .press_on_return()
-        .on_press(move |s: &mut State| s.apply_pr_preset(index))
-        .on_secondary_press(move |s: &mut State, _press, tx: &mut rune::Tx| {
-            if s.pr_preset_menuing(index) {
-                s.close_pr_preset_menu();
-                return;
-            }
-            s.open_pr_preset_menu(index);
-            tx.focus_when_shown("pr-saved-view-menu-rename", true);
-        });
-    // Apply and manage are sibling controls inside a non-focusable container rather than one
-    // button nested inside another, so each has a clear focus target and accessible name.
-    row()
-        .key(format!("pr-saved-view-chip-{index}"))
-        .gap(2.0)
-        .center_y()
-        .child(apply)
-        .child(more)
+                    k.c.border_base
+                },
+            )
+            .fill(if active {
+                k.c.bg_accent.alpha(0.16)
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(k.c.hover)
+            .child(icon(if active { &icons::CHECK } else { &icons::STAR }, 11.0).color(fg))
+            .child(
+                text(name.clone())
+                    .font(k.ty.small_medium)
+                    .color(fg)
+                    .truncate()
+                    .max_w(170.0)
+                    .key(format!("pr-saved-view-{index}-label"))
+                    .help_when_truncated(name.clone()),
+            ),
+    )
+    .key(format!("pr-saved-view-{index}"))
+    .role("button")
+    .label(format!("Apply saved view {name}"))
+    .help(summary)
+    .focusable(true)
+    .press_on_return()
+    .on_press(move |s: &mut State| s.apply_pr_preset(index))
 }
 
 /// One-click saved-view shortcuts below the inbox toolbar. The chips scroll in one row so even
 /// the full preset limit never pushes the list down. It only exists while a view is saved; the
-/// toolbar's **Views** trigger keeps saving and deleting.
+/// toolbar's **Views** trigger owns saving, renaming, updating, reordering and deleting.
 fn pr_saved_views_strip(s: &State, k: &Kit) -> El {
     let mut chips = row().gap(6.0).center_y();
     for (index, preset) in s.pr_presets.iter().enumerate() {
@@ -1137,7 +1077,8 @@ fn summary_values(values: impl Iterator<Item = String>) -> Option<String> {
 
 fn pr_presets_panel(s: &State, k: &Kit) -> El {
     let name_empty = s.pr_preset_name.text.trim().is_empty();
-    let mut rows = col().w_full().gap(2.0);
+    let at_limit = s.pr_presets.len() >= crate::state::PR_FILTER_PRESET_LIMIT;
+    let mut rows = col().w_full().gap(4.0);
     if s.pr_presets.is_empty() {
         rows = rows.child(
             text("No saved views yet.")
@@ -1148,6 +1089,106 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
         );
     }
     for (index, preset) in s.pr_presets.iter().enumerate() {
+        if s.pr_preset_renaming(index) {
+            let rename = s
+                .pr_preset_rename
+                .as_ref()
+                .expect("renaming saved view has an editor");
+            let error = rename.error.clone();
+            let invalid = error.is_some();
+            let empty = rename.name.text.trim().is_empty();
+            let mut editor = col().key("pr-preset-rename-card").w_full().gap(4.0).child(
+                TextInput::new(&rename.name)
+                    .label("View name")
+                    .placeholder("View name…")
+                    .width(None)
+                    .invalid(invalid)
+                    .on_edit(|s: &mut State| {
+                        &mut s.pr_preset_rename.as_mut().expect("rename open").name
+                    })
+                    .on_change(|s: &mut State, _: &mut rune::Tx| s.clear_pr_preset_rename_error())
+                    .on_key_preview(
+                        move |s: &mut State, ev: &rune::KeyEvent, tx: &mut rune::Tx| {
+                            if ev.key != rune::Key::Escape {
+                                return false;
+                            }
+                            s.cancel_pr_preset_rename();
+                            tx.focus(format!("pr-preset-rename-{index}"), false);
+                            true
+                        },
+                    )
+                    .on_submit(move |s: &mut State, tx: &mut rune::Tx| {
+                        if s.submit_pr_preset_rename() {
+                            tx.focus(format!("pr-preset-rename-{index}"), false);
+                        }
+                    })
+                    .build(k)
+                    .key("pr-preset-rename-input"),
+            );
+            if let Some(error) = &error {
+                editor = editor.child(
+                    row()
+                        .key("pr-preset-rename-error-row")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(5.0)
+                        .items_start()
+                        .child(icon(&icons::WARNING, 12.0).color(k.c.danger.fg))
+                        .child(
+                            text(error.clone())
+                                .font(k.ty.small)
+                                .color(k.c.danger.fg)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap()
+                                .key("pr-preset-rename-error"),
+                        ),
+                );
+            }
+            editor = editor.child(
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(el().grow(1.0))
+                    .child(
+                        Button::new("Cancel")
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .help("Keep the saved view's current name")
+                            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                s.cancel_pr_preset_rename();
+                                tx.focus(format!("pr-preset-rename-{index}"), false);
+                            })
+                            .build(k)
+                            .hit_slop_xy(0.0, INLINE_HIT_SLOP)
+                            .key("pr-preset-rename-cancel"),
+                    )
+                    .child(
+                        Button::new("Save name")
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .help("Save this saved-view name")
+                            .disabled(empty || invalid)
+                            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                if s.submit_pr_preset_rename() {
+                                    tx.focus(format!("pr-preset-rename-{index}"), false);
+                                }
+                            })
+                            .build(k)
+                            .hit_slop_xy(0.0, INLINE_HIT_SLOP)
+                            .key("pr-preset-rename-save"),
+                    ),
+            );
+            rows = rows.child(
+                col()
+                    .key(format!("pr-preset-row-{index}"))
+                    .w_full()
+                    .gap(2.0)
+                    .child(editor),
+            );
+            continue;
+        }
         let active = s.pr_preset_matches(preset);
         let name = preset.name.clone();
         let summary = pr_preset_summary(preset);
@@ -1194,37 +1235,120 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
             .focusable(true)
             .press_on_return()
             .on_press(move |s: &mut State| s.apply_pr_preset(index));
+        let rename = Button::new("Rename")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Rename this saved view")
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.begin_pr_preset_rename(index);
+                tx.focus_when_shown("pr-preset-rename-input", true);
+            })
+            .build(k)
+            .hit_slop_xy(0.0, INLINE_HIT_SLOP)
+            .key(format!("pr-preset-rename-{index}"));
+        let update = Button::new("Update")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help(if active {
+                "This saved view already matches the current filters, search and grouping"
+            } else {
+                "Replace this saved view's view, filters, search and grouping with the current inbox state"
+            })
+            .disabled(active)
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if s.update_pr_preset(index) {
+                    tx.focus(format!("pr-preset-{index}"), false);
+                }
+            })
+            .build(k)
+            .hit_slop_xy(0.0, INLINE_HIT_SLOP)
+            .key(format!("pr-preset-update-{index}"));
+        let move_up = Button::new("Move up")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Move this saved view earlier in the chip strip")
+            .disabled(index == 0)
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if let Some(target) = s.move_pr_preset(index, -1) {
+                    let key = if target > 0 {
+                        format!("pr-preset-move-up-{target}")
+                    } else {
+                        format!("pr-preset-rename-{target}")
+                    };
+                    tx.focus(key, false);
+                }
+            })
+            .build(k)
+            .hit_slop_xy(0.0, INLINE_HIT_SLOP)
+            .key(format!("pr-preset-move-up-{index}"));
+        let move_down = Button::new("Move down")
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .help("Move this saved view later in the chip strip")
+            .disabled(index + 1 >= s.pr_presets.len())
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                if let Some(target) = s.move_pr_preset(index, 1) {
+                    let key = if target + 1 < s.pr_presets.len() {
+                        format!("pr-preset-move-down-{target}")
+                    } else {
+                        format!("pr-preset-rename-{target}")
+                    };
+                    tx.focus(key, false);
+                }
+            })
+            .build(k)
+            .hit_slop_xy(0.0, INLINE_HIT_SLOP)
+            .key(format!("pr-preset-move-down-{index}"));
         let delete = IconButton::new(&icons::DELETE)
             .variant(IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
-            .help("Delete this saved view")
-            .on_press(move |s: &mut State| s.delete_pr_preset(index))
+            .help("Delete this saved view. The current filters stay as they are.")
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                s.delete_pr_preset(index);
+                let target = if index < s.pr_presets.len() {
+                    format!("pr-preset-rename-{index}")
+                } else if let Some(last) = s.pr_presets.len().checked_sub(1) {
+                    format!("pr-preset-rename-{last}")
+                } else {
+                    "pr-preset-name".to_string()
+                };
+                tx.focus(target, false);
+            })
             .build(k)
             .key(format!("pr-preset-delete-{index}"));
         rows = rows.child(
-            row()
+            col()
+                .key(format!("pr-preset-row-{index}"))
                 .w_full()
-                .gap(4.0)
-                .center_y()
+                .gap(1.0)
                 .child(apply)
-                .child(delete),
+                .child(
+                    row()
+                        .w_full()
+                        .gap(2.0)
+                        .center_y()
+                        .child(rename)
+                        .child(update)
+                        .child(move_up)
+                        .child(move_down)
+                        .child(el().grow(1.0))
+                        .child(delete),
+                ),
         );
     }
 
     let mut body = col()
         .key("pr-presets-panel")
-        .w(300.0)
+        .w(360.0)
         .padding(8.0)
         .gap(6.0)
-        .role("menu")
-        .label("Saved inbox views")
+        .role("dialog")
+        .label("Saved views")
         .child(
-            row().w_full().gap(6.0).center_y().child(
-                text("Saved views")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint)
-                    .grow(1.0),
-            ),
+            text("Saved views")
+                .font(k.ty.small_medium)
+                .color(k.c.text_faint)
+                .w_full(),
         )
         .child(
             TextInput::new(&s.pr_preset_name)
@@ -1241,18 +1365,18 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
                 .help("Save the current view, filters and grouping")
-                .disabled(name_empty)
+                .disabled(name_empty || at_limit)
                 .on_press(|s: &mut State| s.save_pr_preset())
                 .build(k)
                 .key("pr-preset-save"),
         )
-        .child(divider(k).my(2.0))
         .child(
-            rows.max_h(320.0)
+            rows.key("pr-preset-list")
+                .max_h(320.0)
                 .scroll(ScrollSpec::default())
                 .scroll_bar(k),
         );
-    if s.pr_presets.len() >= crate::state::PR_FILTER_PRESET_LIMIT {
+    if at_limit {
         body = body.child(
             text(format!(
                 "The limit of {} saved views is reached.",
@@ -1263,13 +1387,18 @@ fn pr_presets_panel(s: &State, k: &Kit) -> El {
             .key("pr-preset-limit"),
         );
     }
-    popover::anchored(
-        k,
-        popover::raised(k, body, k.radius.md).modal(true, |s: &mut State| s.close_pr_presets()),
-        "pr-preset-trigger",
-        Placement::BottomEnd,
-        6.0,
-    )
+    let surface = popover::raised(k, body, k.radius.md)
+        .on_escape(|s: &mut State, tx: &mut rune::Tx| {
+            if let Some(index) = s.pr_preset_rename.as_ref().map(|rename| rename.index) {
+                s.cancel_pr_preset_rename();
+                tx.focus(format!("pr-preset-rename-{index}"), false);
+            } else {
+                s.close_pr_presets();
+                tx.focus("pr-preset-trigger", false);
+            }
+        })
+        .modal(true, |s: &mut State| s.close_pr_presets());
+    popover::anchored(k, surface, "pr-preset-trigger", Placement::BottomEnd, 6.0)
 }
 
 /// The inbox's page-level view tabs. The strip spans the content grid, the active tab is marked

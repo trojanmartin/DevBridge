@@ -1,10 +1,12 @@
 //! Desktop notifications: event formatting, stable dedupe keys, bounded seen-key tracking and
 //! click payload routing.
 //!
-//! Event detection runs from state messages and `poll`, never from render. Initial loads prime the
-//! relevant sources silently, so existing review requests, comments, checks, runs and approvals
-//! never notify when the app starts. Notifications are skipped while DevBridge is focused; the
-//! event is still remembered so switching away later does not replay stale notifications.
+//! Event detection runs from state messages and `poll`, never from render. Only items tied to the
+//! signed-in user notify: review requests and approvals assigned to them, comments on authored or
+//! followed PRs, checks on authored or followed PRs, and failed runs they requested. Initial loads
+//! prime the relevant sources silently, so existing events never notify when the app starts.
+//! Notifications are skipped while DevBridge is focused; the event is still remembered so
+//! switching away later does not replay stale notifications.
 
 use std::collections::{HashMap, VecDeque};
 
@@ -451,7 +453,15 @@ impl NotificationTracker {
         &mut self,
         pr: &PullRequest,
         policies: &[Policy],
+        me: Option<&Me>,
+        followed: bool,
     ) -> Vec<AppNotification> {
+        let Some(me) = me.filter(|me| me.is_known()) else {
+            return Vec::new();
+        };
+        if !pr.is_mine(Some(me)) && !followed {
+            return Vec::new();
+        }
         let Some(phase) = check_phase(policies) else {
             return Vec::new();
         };
@@ -479,10 +489,18 @@ impl NotificationTracker {
         }
     }
 
-    pub fn observe_runs(&mut self, source: &str, runs: &[PipelineRun]) -> Vec<AppNotification> {
+    pub fn observe_runs(
+        &mut self,
+        source: &str,
+        runs: &[PipelineRun],
+        me: Option<&Me>,
+    ) -> Vec<AppNotification> {
+        let Some(me) = me.filter(|me| me.is_known()) else {
+            return Vec::new();
+        };
         let candidates = runs
             .iter()
-            .filter(|run| run.failed())
+            .filter(|run| run.failed() && run.requested_by_me(Some(me)))
             .map(run_failed)
             .collect();
         self.observe(source, candidates)
@@ -492,11 +510,15 @@ impl NotificationTracker {
         &mut self,
         run: &PipelineRun,
         approvals: &[PipelineApproval],
+        me: Option<&Me>,
     ) -> Vec<AppNotification> {
+        let Some(me) = me.filter(|me| me.is_known()) else {
+            return Vec::new();
+        };
         let source = format!("approvals:{}", run.key());
         let candidates = approvals
             .iter()
-            .filter(|approval| approval.is_pending())
+            .filter(|approval| approval.is_pending() && approval.concerns_me(run, Some(me)))
             .map(|approval| approval_pending(run, approval))
             .collect();
         self.observe(&source, candidates)
@@ -613,6 +635,14 @@ mod tests {
         }
     }
 
+    fn own_pr() -> PullRequest {
+        PullRequest {
+            author: "Alex Morgan".into(),
+            author_unique: "alex@contoso.com".into(),
+            ..pr()
+        }
+    }
+
     fn run(result: &str) -> PipelineRun {
         PipelineRun {
             org_url: "https://dev.azure.com/contoso".into(),
@@ -623,6 +653,7 @@ mod tests {
             build_number: "20261203.1".into(),
             status: "completed".into(),
             result: result.into(),
+            requested_by: "Alex Morgan".into(),
             ..PipelineRun::default()
         }
     }
@@ -842,57 +873,237 @@ mod tests {
 
     #[test]
     fn tracker_notifies_on_check_transitions_only_after_initial_observation() {
-        let pr = pr();
+        let me = me();
+        let pr = own_pr();
         let mut tracker = NotificationTracker::default();
         let running = vec![policy("Build", "queued")];
-        assert!(tracker.observe_checks(&pr, &running).is_empty());
+        assert!(
+            tracker
+                .observe_checks(&pr, &running, Some(&me), false)
+                .is_empty()
+        );
         let failed = vec![policy("Build", "rejected")];
-        let events = tracker.observe_checks(&pr, &failed);
+        let events = tracker.observe_checks(&pr, &failed, Some(&me), false);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].title, "Checks failed on #42");
         assert_eq!(events[0].body, "Catalog #42: Build");
         // Repeating the same failed state does not notify again.
-        assert!(tracker.observe_checks(&pr, &failed).is_empty());
+        assert!(
+            tracker
+                .observe_checks(&pr, &failed, Some(&me), false)
+                .is_empty()
+        );
         let passed = vec![policy("Build", "approved")];
-        let events = tracker.observe_checks(&pr, &passed);
+        let events = tracker.observe_checks(&pr, &passed, Some(&me), false);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].title, "Checks passed on #42");
         // An already-failed PR primed on first observation does not notify during initial load.
         let mut initial = NotificationTracker::default();
-        assert!(initial.observe_checks(&pr, &failed).is_empty());
-        assert!(initial.observe_checks(&pr, &passed).len() == 1);
+        assert!(
+            initial
+                .observe_checks(&pr, &failed, Some(&me), false)
+                .is_empty()
+        );
+        assert!(initial.observe_checks(&pr, &passed, Some(&me), false).len() == 1);
+    }
+
+    #[test]
+    fn tracker_ignores_checks_for_other_users_prs_and_unknown_users() {
+        let me = me();
+        let other = pr();
+        let mut tracker = NotificationTracker::default();
+        let running = vec![policy("Build", "queued")];
+        let failed = vec![policy("Build", "rejected")];
+        assert!(
+            tracker
+                .observe_checks(&other, &running, Some(&me), false)
+                .is_empty()
+        );
+        assert!(
+            tracker
+                .observe_checks(&other, &failed, Some(&me), false)
+                .is_empty()
+        );
+
+        let own = own_pr();
+        let mut unknown = NotificationTracker::default();
+        assert!(
+            unknown
+                .observe_checks(&own, &running, None, false)
+                .is_empty()
+        );
+        assert!(
+            unknown
+                .observe_checks(&own, &failed, None, false)
+                .is_empty()
+        );
+        assert!(
+            unknown
+                .observe_checks(&own, &running, Some(&Me::default()), false)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn tracker_notifies_checks_for_followed_other_prs_until_unfollowed() {
+        let me = me();
+        let other = pr();
+        let running = vec![policy("Build", "queued")];
+        let failed = vec![policy("Build", "rejected")];
+        let passed = vec![policy("Build", "approved")];
+
+        let mut tracker = NotificationTracker::default();
+        assert!(
+            tracker
+                .observe_checks(&other, &running, Some(&me), true)
+                .is_empty()
+        );
+        let events = tracker.observe_checks(&other, &failed, Some(&me), true);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].title, "Checks failed on #42");
+        // After unfollowing, further status changes on someone else's PR stay silent.
+        assert!(
+            tracker
+                .observe_checks(&other, &passed, Some(&me), false)
+                .is_empty()
+        );
+
+        // Unfollowed other-user PRs never prime or notify, and unknown users notify for none.
+        let mut unfollowed = NotificationTracker::default();
+        assert!(
+            unfollowed
+                .observe_checks(&other, &running, Some(&me), false)
+                .is_empty()
+        );
+        assert!(
+            unfollowed
+                .observe_checks(&other, &failed, Some(&me), false)
+                .is_empty()
+        );
+        let mut unknown = NotificationTracker::default();
+        assert!(
+            unknown
+                .observe_checks(&other, &running, None, true)
+                .is_empty()
+        );
+        assert!(
+            unknown
+                .observe_checks(&other, &failed, None, true)
+                .is_empty()
+        );
     }
 
     #[test]
     fn tracker_primes_initial_runs_and_notifies_when_a_run_transitions_to_failed() {
+        let me = me();
         let mut tracker = NotificationTracker::default();
         let mut running = run("");
         running.status = "inProgress".into();
         let failed = run("failed");
         assert!(
             tracker
-                .observe_runs("runs:contoso|Platform", std::slice::from_ref(&running))
+                .observe_runs(
+                    "runs:contoso|Platform",
+                    std::slice::from_ref(&running),
+                    Some(&me)
+                )
                 .is_empty()
         );
-        let events = tracker.observe_runs("runs:contoso|Platform", std::slice::from_ref(&failed));
+        let events = tracker.observe_runs(
+            "runs:contoso|Platform",
+            std::slice::from_ref(&failed),
+            Some(&me),
+        );
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].title, "Pipeline run failed");
         assert!(
             tracker
-                .observe_runs("runs:contoso|Platform", std::slice::from_ref(&failed))
+                .observe_runs(
+                    "runs:contoso|Platform",
+                    std::slice::from_ref(&failed),
+                    Some(&me)
+                )
                 .is_empty()
         );
 
         let mut initial = NotificationTracker::default();
         assert!(
             initial
-                .observe_runs("runs:contoso|Platform", std::slice::from_ref(&failed))
+                .observe_runs(
+                    "runs:contoso|Platform",
+                    std::slice::from_ref(&failed),
+                    Some(&me)
+                )
                 .is_empty()
         );
     }
 
     #[test]
+    fn tracker_ignores_runs_triggered_by_other_users_or_without_a_known_user() {
+        let me = me();
+        let mut tracker = NotificationTracker::default();
+        let other_running = PipelineRun {
+            id: 9001,
+            requested_by: "Sam Okafor".into(),
+            ..run("")
+        };
+        let other_failed = PipelineRun {
+            status: "completed".into(),
+            result: "failed".into(),
+            ..other_running.clone()
+        };
+        let own_running = PipelineRun {
+            id: 9002,
+            status: "inProgress".into(),
+            result: String::new(),
+            ..run("")
+        };
+        let own_failed = PipelineRun {
+            status: "completed".into(),
+            result: "failed".into(),
+            ..own_running.clone()
+        };
+        assert!(
+            tracker
+                .observe_runs(
+                    "runs:contoso|Platform",
+                    &[other_running, own_running],
+                    Some(&me)
+                )
+                .is_empty()
+        );
+        let events = tracker.observe_runs(
+            "runs:contoso|Platform",
+            &[other_failed.clone(), own_failed],
+            Some(&me),
+        );
+        assert_eq!(events.len(), 1);
+        assert!(matches!(
+            events[0].target,
+            NotificationTarget::PipelineRun { run_id: 9002, .. }
+        ));
+
+        let mut unknown = NotificationTracker::default();
+        assert!(
+            unknown
+                .observe_runs("runs:contoso|Platform", &[failed_run()], None)
+                .is_empty()
+        );
+        // First observation after the user becomes known primes silently instead of replaying.
+        assert!(
+            unknown
+                .observe_runs("runs:contoso|Platform", &[failed_run()], Some(&me))
+                .is_empty()
+        );
+    }
+
+    fn failed_run() -> PipelineRun {
+        run("failed")
+    }
+
+    #[test]
     fn tracker_notifies_once_when_pending_approval_appears() {
+        let me = me();
         let run = run("");
         let pending = PipelineApproval {
             id: "approval-1".into(),
@@ -905,19 +1116,126 @@ mod tests {
             ..PipelineApproval::default()
         };
         let mut tracker = NotificationTracker::default();
-        assert!(tracker.observe_approvals(&run, &[]).is_empty());
-        let events = tracker.observe_approvals(&run, std::slice::from_ref(&pending));
+        assert!(tracker.observe_approvals(&run, &[], Some(&me)).is_empty());
+        let events = tracker.observe_approvals(&run, std::slice::from_ref(&pending), Some(&me));
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].title, "Approval needed");
         assert!(
             tracker
-                .observe_approvals(&run, std::slice::from_ref(&pending))
+                .observe_approvals(&run, std::slice::from_ref(&pending), Some(&me))
                 .is_empty()
         );
         assert!(
             tracker
-                .observe_approvals(&run, &[pending, approved])
+                .observe_approvals(&run, &[pending, approved], Some(&me))
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn tracker_filters_approvals_by_assignee_then_run_requester() {
+        let me = me();
+        let own_run = run("");
+        let other_run = PipelineRun {
+            id: 9901,
+            requested_by: "Sam Okafor".into(),
+            ..run("")
+        };
+        let assigned_other = PipelineApproval {
+            id: "assigned-other".into(),
+            status: "pending".into(),
+            steps: vec![crate::model::ApprovalStep {
+                assigned_approver: crate::model::ApprovalIdentity {
+                    id: "id-sam".into(),
+                    display_name: "Sam Okafor".into(),
+                    unique_name: "sam.okafor@contoso.com".into(),
+                },
+                status: "pending".into(),
+                ..crate::model::ApprovalStep::default()
+            }],
+            ..PipelineApproval::default()
+        };
+        let assigned_me = PipelineApproval {
+            id: "assigned-me".into(),
+            status: "pending".into(),
+            steps: vec![crate::model::ApprovalStep {
+                assigned_approver: crate::model::ApprovalIdentity {
+                    id: "id-alex".into(),
+                    display_name: String::new(),
+                    unique_name: "ALEX@CONTOSO.COM".into(),
+                },
+                status: "pending".into(),
+                ..crate::model::ApprovalStep::default()
+            }],
+            ..PipelineApproval::default()
+        };
+        let unassigned = PipelineApproval {
+            id: "unassigned".into(),
+            status: "pending".into(),
+            ..PipelineApproval::default()
+        };
+
+        // Explicitly assigned to someone else stays excluded even on the user's own run.
+        let mut tracker = NotificationTracker::default();
+        assert!(
+            tracker
+                .observe_approvals(&own_run, std::slice::from_ref(&assigned_other), Some(&me))
+                .is_empty()
+        );
+        let events = tracker.observe_approvals(
+            &own_run,
+            &[assigned_other.clone(), unassigned.clone()],
+            Some(&me),
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].key,
+            format!("approval-pending:{}:unassigned", own_run.key())
+        );
+
+        // A new approval assigned to the user notifies even on another user's run.
+        let mut other = NotificationTracker::default();
+        assert!(
+            other
+                .observe_approvals(&other_run, &[], Some(&me))
+                .is_empty()
+        );
+        let events = other.observe_approvals(
+            &other_run,
+            &[assigned_me.clone(), assigned_other.clone()],
+            Some(&me),
+        );
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].key,
+            format!("approval-pending:{}:assigned-me", other_run.key())
+        );
+
+        // Without an assigned approver, only runs the user triggered count.
+        let mut fallback = NotificationTracker::default();
+        assert!(
+            fallback
+                .observe_approvals(&other_run, &[], Some(&me))
+                .is_empty()
+        );
+        assert!(
+            fallback
+                .observe_approvals(&other_run, std::slice::from_ref(&unassigned), Some(&me))
+                .is_empty(),
+            "unassigned approval on another user's run is excluded"
+        );
+        let mut own_fallback = NotificationTracker::default();
+        assert!(
+            own_fallback
+                .observe_approvals(&own_run, &[], Some(&me))
+                .is_empty()
+        );
+        let events =
+            own_fallback.observe_approvals(&own_run, std::slice::from_ref(&unassigned), Some(&me));
+        assert_eq!(events.len(), 1);
+        assert_eq!(
+            events[0].key,
+            format!("approval-pending:{}:unassigned", own_run.key())
         );
     }
 

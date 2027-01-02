@@ -796,6 +796,42 @@ pub struct BranchStats {
     pub is_base_version: bool,
 }
 
+/// Order branch names with policy-protected branches first, each group alphabetically and the
+/// default branch leading the protected group. When protection is unknown the cached order is
+/// kept untouched so no branch is guessed protected.
+pub fn order_branches_protected_first(
+    branches: &[String],
+    protected: &HashSet<String>,
+    protection_loaded: bool,
+    default_branch: &str,
+) -> Vec<String> {
+    if !protection_loaded {
+        return branches.to_vec();
+    }
+    let default_branch = default_branch.trim();
+    let mut protected_rows = Vec::new();
+    let mut rest = Vec::new();
+    for branch in branches {
+        if protected.contains(branch.trim()) {
+            protected_rows.push(branch.clone());
+        } else {
+            rest.push(branch.clone());
+        }
+    }
+    protected_rows.sort_by_key(|branch| branch.to_ascii_lowercase());
+    rest.sort_by_key(|branch| branch.to_ascii_lowercase());
+    if !default_branch.is_empty()
+        && let Some(index) = protected_rows
+            .iter()
+            .position(|branch| branch.trim() == default_branch)
+    {
+        let default = protected_rows.remove(index);
+        protected_rows.insert(0, default);
+    }
+    protected_rows.extend(rest);
+    protected_rows
+}
+
 /// The first-class Branches/Tags mode for one repository. Names and tags are mirrored from the
 /// explorer's canonical caches; only the tab, filter and bounded stats cache live here.
 #[derive(Clone, Debug, Default)]
@@ -803,6 +839,9 @@ pub struct RepoBranchesState {
     pub tab: RepoBranchesTab,
     pub search: TextEdit,
     pub branches: Vec<String>,
+    /// Branch names protected by enabled policies, mirrored from the repository branch cache.
+    pub protected: HashSet<String>,
+    pub protection_loaded: bool,
     pub tags: Vec<RepoTag>,
     pub loading: bool,
     pub loaded: bool,
@@ -841,6 +880,8 @@ impl RepoBranchesState {
     pub fn reset(&mut self) {
         self.request = self.request.wrapping_add(1);
         self.branches.clear();
+        self.protected.clear();
+        self.protection_loaded = false;
         self.tags.clear();
         self.loading = false;
         self.loaded = false;
@@ -871,6 +912,38 @@ impl RepoBranchesState {
         self.loading = false;
         self.loaded = true;
         self.error = None;
+    }
+
+    /// Mirror the loaded policy protection and keep the visible list in canonical picker order:
+    /// protected branches first (default leading when protected), then the remaining branches,
+    /// each group alphabetical. Unknown protection keeps the cached order. If protection arrives
+    /// after stats paging started, reset the cursor so batches follow the reordered rows.
+    pub fn apply_protection(
+        &mut self,
+        protected: HashSet<String>,
+        protection_loaded: bool,
+        default_branch: &str,
+    ) {
+        self.protected = protected;
+        self.protection_loaded = protection_loaded;
+        let ordered = order_branches_protected_first(
+            &self.branches,
+            &self.protected,
+            self.protection_loaded,
+            default_branch,
+        );
+        if ordered != self.branches {
+            self.branches = ordered;
+            self.stats_cursor = 0;
+            if self.stats_target == 0 {
+                self.stats_target = self.branches.len().min(BRANCH_STATS_BATCH);
+            }
+        }
+    }
+
+    /// Whether the branch is marked protected by the mirrored policy state.
+    pub fn is_protected(&self, branch: &str) -> bool {
+        self.protection_loaded && self.protected.contains(branch.trim())
     }
 
     pub fn apply_branch_error(&mut self, error: String) {
@@ -3309,6 +3382,79 @@ mod tests {
         assert!(state.stats_failed.contains(failed));
         assert!(!state.stats_unavailable);
         assert_eq!(state.filtered_branches().len(), 30);
+    }
+
+    #[test]
+    fn branch_list_orders_protected_first_with_filters_and_stats_aligned() {
+        let raw: Vec<String> = ["alpha", "release/1.0", "main", "zeta", "feature/x"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let protected: HashSet<String> = ["main", "release/1.0"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let mut state = RepoBranchesState::default();
+        state.apply_branches(raw.clone());
+        state.apply_protection(protected.clone(), true, "main");
+        let ordered: Vec<&str> = state
+            .filtered_branches()
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            ordered,
+            ["main", "release/1.0", "alpha", "feature/x", "zeta"],
+            "protected branches lead, default first, each group alphabetical"
+        );
+        assert!(state.is_protected("main"));
+        assert!(state.is_protected(" release/1.0 "));
+        assert!(!state.is_protected("alpha"));
+
+        state.search = TextEdit::new("e");
+        let filtered: Vec<&str> = state
+            .filtered_branches()
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            filtered,
+            ["release/1.0", "feature/x", "zeta"],
+            "search keeps the protected-first order"
+        );
+        state.search = TextEdit::new("release");
+        assert_eq!(state.filtered_branches(), ["release/1.0"]);
+        state.search = TextEdit::default();
+
+        let requests = state.take_stats_requests(2);
+        assert_eq!(
+            requests,
+            ["main", "release/1.0"],
+            "the first stats batch follows the visible protected-first order"
+        );
+
+        let mut unknown = RepoBranchesState::default();
+        unknown.apply_branches(raw.clone());
+        unknown.apply_protection(protected.clone(), false, "main");
+        let kept: Vec<&str> = unknown
+            .filtered_branches()
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            kept,
+            ["alpha", "release/1.0", "main", "zeta", "feature/x"],
+            "unknown protection keeps the cached order"
+        );
+        assert!(!unknown.is_protected("main"));
+
+        let mut late = RepoBranchesState::default();
+        late.apply_branches(raw);
+        assert_eq!(late.take_stats_requests(1), ["alpha"]);
+        late.apply_protection(protected, true, "main");
+        assert_eq!(late.stats_cursor, 0, "reordering restarts the stats cursor");
+        assert_eq!(late.take_stats_requests(1), ["main"]);
+        assert!(!late.filtered_branches().is_empty());
     }
 
     #[test]

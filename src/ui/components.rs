@@ -729,7 +729,7 @@ pub fn close_button<S: 'static>(k: &Kit, help: &str, on_press: impl Fn(&mut S) +
         .build(k)
 }
 
-/// One full-row disclosure header shared by PR sections and pipeline inspector disclosures.
+/// One full-row disclosure header shared by PR sections.
 /// The whole row toggles by click, Enter or Space, with hover and focus feedback across the row
 /// and a single trailing chevron that points down when expanded. Nested controls passed in
 /// `content` keep their own press handling.

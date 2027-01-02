@@ -73,14 +73,18 @@ pub fn button(s: &State, k: &Kit, digest: &attention::AttentionDigest) -> El {
     } else {
         k.c.icon_muted
     };
-    let label = if total == 0 {
-        "Attention: nothing needs attention".to_string()
-    } else {
+    let label = if total > 0 {
         format!(
             "Attention: {total} item{}. {}.",
             if total == 1 { "" } else { "s" },
             summary(digest)
         )
+    } else if digest.user_known {
+        "Attention: nothing needs attention".to_string()
+    } else if s.env_loading {
+        "Attention: loading your account".to_string()
+    } else {
+        "Attention: sign in to see your items".to_string()
     };
     let mut content = row()
         .min_h(k.text_size(28.0))
@@ -155,11 +159,11 @@ pub fn button(s: &State, k: &Kit, digest: &attention::AttentionDigest) -> El {
 
 /// The anchored Attention popover. It fits the minimum window with an internally scrolling list
 /// and a fixed header/footer.
-pub fn panel(_s: &State, k: &Kit, digest: &attention::AttentionDigest) -> El {
+pub fn panel(s: &State, k: &Kit, digest: &attention::AttentionDigest) -> El {
     let body_height = panel_height(digest);
     let mut list = col().w_full().gap(2.0).padding(6.0);
     if digest.is_empty() {
-        list = list.child(empty_state(k));
+        list = list.child(empty_state(k, digest, s.env_loading));
     } else {
         for group in &digest.groups {
             list = list.child(group_header(k, group.kind, group.count()));
@@ -186,7 +190,7 @@ pub fn panel(_s: &State, k: &Kit, digest: &attention::AttentionDigest) -> El {
         .padding(0.0)
         .role("dialog")
         .label("Attention")
-        .help("Shows items from loaded projects and cached data.")
+        .help("Shows your items from loaded projects and cached data.")
         .on_mount(|_: &mut State, tx: &mut Tx| {
             tx.focus_when_shown("attention-close", false);
         })
@@ -408,7 +412,50 @@ fn item_row(k: &Kit, item: &AttentionItem) -> El {
     })
 }
 
-fn empty_state(k: &Kit) -> El {
+fn empty_state(k: &Kit, digest: &attention::AttentionDigest, loading: bool) -> El {
+    if !digest.user_known {
+        let title = if loading {
+            "Loading your account"
+        } else {
+            "Sign in to see your items"
+        };
+        return el()
+            .key("attention-empty")
+            .w_full()
+            .h(160.0)
+            .center()
+            .child(
+                col()
+                    .items_center()
+                    .gap(6.0)
+                    .padding(16.0)
+                    .child(icon_tile(
+                        38.0,
+                        &icons::BELL,
+                        18.0,
+                        k.c.text_muted,
+                        k.c.layer_02,
+                    ))
+                    .child(
+                        text(title)
+                            .key("attention-empty-title")
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        text(
+                            "Your pull requests, failed checks, runs and approvals will appear \
+                             here.",
+                        )
+                        .key("attention-empty-copy")
+                        .font(k.ty.small)
+                        .color(k.c.text_faint)
+                        .max_w(340.0)
+                        .center()
+                        .wrap(),
+                    ),
+            );
+    }
     el().key("attention-empty")
         .w_full()
         .h(160.0)
@@ -433,12 +480,14 @@ fn empty_state(k: &Kit) -> El {
                 )
                 .child(
                     text(
-                        "No unread pull requests, failed checks, failed runs or pending approvals.",
+                        "No unread pull requests, failed checks, failed runs or pending approvals \
+                         for you.",
                     )
                     .key("attention-empty-copy")
                     .font(k.ty.small)
                     .color(k.c.text_faint)
-                    .w_full()
+                    .max_w(340.0)
+                    .center()
                     .wrap(),
                 ),
         )

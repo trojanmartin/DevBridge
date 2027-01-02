@@ -297,31 +297,16 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
             tx.focus("pipeline-tree-menu", false);
             return true;
         }
-        // The saved-views popover is inline, not a modal overlay. Escape closes it even while its
-        // name field owns focus; the list shortcuts stay available otherwise.
+        // The saved-views popover is inline, not a modal overlay. Escape first cancels an inline
+        // rename and returns focus to that row's Rename action; otherwise it closes the panel.
         if !pr_nav_blocked(s) && s.pr_presets_open && ev.key == rune::Key::Escape {
-            s.close_pr_presets();
-            tx.focus("pr-preset-trigger", false);
-            return true;
-        }
-        // The chip management menu and its inline rename editor are modal to the keyboard. Escape
-        // closes only the closest surface and returns focus to the chip's ⋯ button, and the
-        // rename field keeps receiving ordinary typing while it owns focus.
-        if ev.key == rune::Key::Escape && s.pr_preset_rename.is_some() {
-            let index = s
-                .pr_preset_rename
-                .as_ref()
-                .map(|rename| rename.index)
-                .unwrap_or_default();
-            s.cancel_pr_preset_rename();
-            tx.focus(format!("pr-saved-view-more-{index}"), false);
-            return true;
-        }
-        if ev.key == rune::Key::Escape
-            && let Some(index) = s.pr_preset_menu
-        {
-            s.close_pr_preset_menu();
-            tx.focus(format!("pr-saved-view-more-{index}"), false);
+            if let Some(index) = s.pr_preset_rename.as_ref().map(|rename| rename.index) {
+                s.cancel_pr_preset_rename();
+                tx.focus(format!("pr-preset-rename-{index}"), false);
+            } else {
+                s.close_pr_presets();
+                tx.focus("pr-preset-trigger", false);
+            }
             return true;
         }
         // A thread header's `⋯` or a comment's own `⋯` is inline too. Escape dismisses it before
@@ -747,15 +732,12 @@ fn topbar_title_action(s: &State) -> Option<(TitleAction, String)> {
             .selected_pr
             .is_some()
             .then(|| (TitleAction::ClosePr, "Open the pull requests inbox".into())),
-        Screen::Pipelines => (s.run_view.is_some()
-            || s.pipeline_detail_open
-            || s.pipeline_inspector_open)
-            .then(|| {
-                (
-                    TitleAction::PipelinesOverview,
-                    "Open the pipelines overview".into(),
-                )
-            }),
+        Screen::Pipelines => (s.run_view.is_some() || s.pipeline_detail_open).then(|| {
+            (
+                TitleAction::PipelinesOverview,
+                "Open the pipelines overview".into(),
+            )
+        }),
         Screen::Releases => s.selected_release.is_some().then(|| {
             (
                 TitleAction::CloseRelease,
@@ -980,26 +962,6 @@ fn topbar_crumbs(s: &State) -> Vec<Crumb> {
                     ];
                 }
                 return vec![Crumb::current("Run", "crumb-run")];
-            }
-            if s.pipeline_inspector_open
-                && let Some(key) = s.selected_pipeline_run.as_deref()
-                && let Some(run) = s
-                    .all_snapshots()
-                    .into_iter()
-                    .flat_map(|snapshot| snapshot.runs.iter())
-                    .find(|run| run.key() == key)
-            {
-                return vec![
-                    Crumb::link(
-                        run.pipeline_name.clone(),
-                        "crumb-pipeline",
-                        CrumbAction::PipelineDefinition {
-                            key: format!("{}|{}|{}", run.org_url, run.project, run.pipeline_id),
-                        },
-                        format!("Open the {} pipeline definition", run.pipeline_name),
-                    ),
-                    Crumb::current(format!("Build #{}", run.build_number), "crumb-run"),
-                ];
             }
             if s.pipeline_detail_open
                 && let Some(pipeline) = s.selected_pipeline.as_deref().and_then(|key| {
@@ -1331,7 +1293,7 @@ pub(crate) fn page_search_available(s: &State) -> bool {
     match s.screen {
         Screen::Dashboard => true,
         Screen::PullRequests => s.selected_pr.is_none(),
-        Screen::Pipelines => s.run_view.is_none() && !s.pipeline_inspector_open,
+        Screen::Pipelines => s.run_view.is_none(),
         Screen::Releases => {
             s.selected_release.is_none()
                 || (s
@@ -1909,27 +1871,13 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     if s.pr_presets_open && ev.key == rune::Key::Escape {
-        s.close_pr_presets();
-        tx.focus("pr-preset-trigger", false);
-        return true;
-    }
-
-    if ev.key == rune::Key::Escape && s.pr_preset_rename.is_some() {
-        let index = s
-            .pr_preset_rename
-            .as_ref()
-            .map(|rename| rename.index)
-            .unwrap_or_default();
-        s.cancel_pr_preset_rename();
-        tx.focus(format!("pr-saved-view-more-{index}"), false);
-        return true;
-    }
-
-    if ev.key == rune::Key::Escape
-        && let Some(index) = s.pr_preset_menu
-    {
-        s.close_pr_preset_menu();
-        tx.focus(format!("pr-saved-view-more-{index}"), false);
+        if let Some(index) = s.pr_preset_rename.as_ref().map(|rename| rename.index) {
+            s.cancel_pr_preset_rename();
+            tx.focus(format!("pr-preset-rename-{index}"), false);
+        } else {
+            s.close_pr_presets();
+            tx.focus("pr-preset-trigger", false);
+        }
         return true;
     }
 
@@ -2290,10 +2238,6 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 rune::Key::Escape => {
                     if s.pipeline_detail_open {
                         s.close_pipeline_detail();
-                        return true;
-                    }
-                    if s.pipeline_inspector_open {
-                        s.close_pipeline_inspector();
                         return true;
                     }
                     if s.selected_pipeline_run.is_some() || s.selected_pipeline.is_some() {

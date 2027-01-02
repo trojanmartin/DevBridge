@@ -253,7 +253,7 @@ fn general_settings(s: &State, k: &Kit) -> El {
                         card_title(k, "Desktop notifications")
                             .grow(1.0)
                             .help(
-                                "Notify about review requests, comments on followed or authored pull requests, checks, failed pipeline runs and pending approvals. Paused while DevBridge is focused.",
+                                "Notify about review requests, comments and checks on your authored or followed pull requests, failed pipeline runs you triggered, and approvals assigned to you. Paused while DevBridge is focused.",
                             ),
                     )
                     .child(

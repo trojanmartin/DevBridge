@@ -25,7 +25,7 @@ pub(crate) fn apply(s: &mut State, tx: &mut Tx, compact: bool) {
     tx.focus_when_shown(key, true);
 }
 
-fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
+fn key_for(s: &State, target: FocusTarget, _compact: bool) -> Option<String> {
     Some(match target {
         FocusTarget::Dashboard if s.selected_projects().is_empty() => "screen-dashboard".into(),
         FocusTarget::Dashboard => "dashboard-focus".into(),
@@ -71,15 +71,10 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
         FocusTarget::PrUpdates => "pr-updates".into(),
         FocusTarget::PrList if crate::ui::prs::visible_prs(s).is_empty() => "search".into(),
         FocusTarget::PrList => "pr-inbox-list".into(),
-        FocusTarget::PipelineList
-            if compact && s.pipeline_inspector_open && s.pipeline_inspector_has_run() =>
-        {
-            "pipeline-open-run".into()
-        }
         FocusTarget::PipelineList => super::pipeline_view::selected_run_row_key(s)
             .or_else(|| super::pipeline_view::first_run_row_key(s))
             .unwrap_or_else(|| "pipeline-runs".into()),
-        FocusTarget::PipelineDefinition => pipeline_definition_focus(s, compact),
+        FocusTarget::PipelineDefinition => pipeline_definition_focus(s),
         FocusTarget::RunDetail if s.run_view.is_none() => "pipeline-runs".into(),
         FocusTarget::RunDetail if s.run_detail_tab == RunDetailTab::Evidence => {
             "run-detail-tab-evidence".into()
@@ -100,7 +95,7 @@ fn key_for(s: &State, target: FocusTarget, compact: bool) -> Option<String> {
 
 /// The definition is an explicit secondary surface; it focuses its primary Run action at every
 /// size now that the in-page Back chevron is gone.
-fn pipeline_definition_focus(s: &State, _compact: bool) -> String {
+fn pipeline_definition_focus(s: &State) -> String {
     if s.pipeline_detail_open && s.selected_pipeline.is_some() {
         return "pipeline-run".into();
     }

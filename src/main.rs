@@ -276,12 +276,12 @@ fn main() {
                 fixtures::pull_requests_saved_views_light,
             ),
             (
-                "pull-requests-saved-view-menu",
-                fixtures::pull_requests_saved_view_menu,
+                "pull-requests-saved-views-panel",
+                fixtures::pull_requests_saved_views_panel,
             ),
             (
-                "pull-requests-saved-view-rename",
-                fixtures::pull_requests_saved_view_rename,
+                "pull-requests-saved-views-panel-light",
+                fixtures::pull_requests_saved_views_panel_light,
             ),
             (
                 "pull-requests-active-filters",
@@ -316,30 +316,6 @@ fn main() {
             (
                 "pipelines-approval-confirm",
                 fixtures::pipelines_approval_confirm,
-            ),
-            (
-                "pipelines-inspector-evidence",
-                fixtures::pipelines_inspector_evidence,
-            ),
-            (
-                "pipelines-inspector-approval-confirm",
-                fixtures::pipelines_inspector_approval_confirm,
-            ),
-            (
-                "pipelines-inspector-expanded",
-                fixtures::pipelines_inspector_expanded,
-            ),
-            (
-                "pipelines-inspector-running",
-                fixtures::pipelines_inspector_running,
-            ),
-            (
-                "pipelines-inspector-succeeded",
-                fixtures::pipelines_inspector_succeeded,
-            ),
-            (
-                "pipelines-inspector-loading",
-                fixtures::pipelines_inspector_loading,
             ),
             ("releases", fixtures::releases),
             ("releases-detail", fixtures::releases_detail),
@@ -451,6 +427,7 @@ fn main() {
             ),
             ("palette-filter-empty", fixtures::palette_filter_empty),
             ("attention", fixtures::attention),
+            ("attention-unknown", fixtures::attention_unknown),
             ("attention-clear", fixtures::attention_clear),
             ("status-fresh", fixtures::status_fresh),
             ("status-syncing", fixtures::status_syncing),
@@ -2823,12 +2800,12 @@ mod tests {
                 fixtures::pull_requests_saved_views_light,
             ),
             (
-                "pull-requests-saved-view-menu",
-                fixtures::pull_requests_saved_view_menu,
+                "pull-requests-saved-views-panel",
+                fixtures::pull_requests_saved_views_panel,
             ),
             (
-                "pull-requests-saved-view-rename",
-                fixtures::pull_requests_saved_view_rename,
+                "pull-requests-saved-views-panel-light",
+                fixtures::pull_requests_saved_views_panel_light,
             ),
             (
                 "pull-requests-active-filters",
@@ -2863,30 +2840,6 @@ mod tests {
             (
                 "pipelines-approval-confirm",
                 fixtures::pipelines_approval_confirm,
-            ),
-            (
-                "pipelines-inspector-evidence",
-                fixtures::pipelines_inspector_evidence,
-            ),
-            (
-                "pipelines-inspector-approval-confirm",
-                fixtures::pipelines_inspector_approval_confirm,
-            ),
-            (
-                "pipelines-inspector-expanded",
-                fixtures::pipelines_inspector_expanded,
-            ),
-            (
-                "pipelines-inspector-running",
-                fixtures::pipelines_inspector_running,
-            ),
-            (
-                "pipelines-inspector-succeeded",
-                fixtures::pipelines_inspector_succeeded,
-            ),
-            (
-                "pipelines-inspector-loading",
-                fixtures::pipelines_inspector_loading,
             ),
             ("releases", fixtures::releases),
             ("releases-detail", fixtures::releases_detail),
@@ -2998,6 +2951,7 @@ mod tests {
             ),
             ("palette-filter-empty", fixtures::palette_filter_empty),
             ("attention", fixtures::attention),
+            ("attention-unknown", fixtures::attention_unknown),
             ("attention-clear", fixtures::attention_clear),
             ("status-fresh", fixtures::status_fresh),
             ("status-syncing", fixtures::status_syncing),
@@ -7080,6 +7034,209 @@ mod tests {
         }
     }
     #[test]
+    fn repository_pull_requests_auto_load_open_without_stale_copy() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repository_files, size);
+            let repo = runtime
+                .state
+                .selected_repo_ref()
+                .cloned()
+                .expect("selected repository");
+            let template = runtime
+                .state
+                .snapshot(&repo.org_url, &repo.project)
+                .and_then(|snapshot| {
+                    snapshot
+                        .prs_open
+                        .iter()
+                        .find(|pr| pr.repo == repo.name)
+                        .cloned()
+                })
+                .or_else(|| {
+                    runtime
+                        .state
+                        .snapshots
+                        .values()
+                        .flat_map(|snapshot| snapshot.prs_open.iter())
+                        .next()
+                        .cloned()
+                })
+                .expect("fixture PR template");
+            let mut missed = template;
+            missed.org_url = repo.org_url.clone();
+            missed.org_name = repo.org_name.clone();
+            missed.project = repo.project.clone();
+            missed.repo = repo.name.clone();
+            missed.id = 26_777;
+            missed.title = "fix: auto-loaded repository open row".into();
+            missed.source = "fix/auto-loaded-open".into();
+            missed.status = "active".into();
+            runtime.update(|s, _| {
+                s.backend = crate::backend::Backend::detect();
+                for snapshot in s.snapshots.values_mut() {
+                    snapshot.prs_open.retain(|pr| {
+                        pr.org_url != repo.org_url
+                            || pr.project != repo.project
+                            || pr.repo != repo.name
+                    });
+                }
+                s.selected_pr = None;
+                s.repo_pr_filter = state::RepoPrFilter::Open;
+                s.repo_pr_history = state::RepoPrHistory::default();
+            });
+            runtime.frame(0.0);
+
+            click(&mut runtime, "repo-mode-prs");
+            assert_eq!(runtime.state.repo_mode, state::RepoMode::PullRequests);
+            assert!(
+                runtime.state.repo_pr_history.open.loading,
+                "entering Pull requests starts the missing open page at {size:?}"
+            );
+            assert_eq!(runtime.state.repo_pr_history.open.page, 0);
+            assert_eq!(runtime.state.repo_pr_history.scope, repo.key());
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "the test runtime never reaches the network at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-pr-history-loading").is_some(),
+                "the first open page shows a clean loading state at {size:?}"
+            );
+            assert!(
+                has_text(&runtime, "Loading open pull requests…"),
+                "{size:?}"
+            );
+            assert!(
+                !has_text_containing(&runtime, "not been fully loaded"),
+                "the obsolete open-queue warning is gone at {size:?}"
+            );
+            assert!(
+                !has_text_containing(&runtime, "have not been fully loaded"),
+                "{size:?}"
+            );
+
+            runtime.update(|s, _| s.set_repo_mode(state::RepoMode::PullRequests));
+            runtime.frame(0.0);
+            assert_eq!(
+                runtime.state.repo_pr_history.open.page, 0,
+                "entering the same mode again never duplicates the open page at {size:?}"
+            );
+            assert!(runtime.state.repo_pr_history.open.loading, "{size:?}");
+
+            runtime.update(|s, _| {
+                assert!(s.apply(state::Msg::RepoPrHistoryPage {
+                    scope: repo.key(),
+                    status: state::RepoPrStatus::Open,
+                    page: 0,
+                    result: Ok(state::RepoPrHistoryPage {
+                        rows: vec![missed.clone()],
+                        has_more: false,
+                    }),
+                }));
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime
+                    .find(&format!("repo-open-pr-{}", missed.id))
+                    .is_some(),
+                "the loaded open row replaces the loading state at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-pr-history-loading").is_none(),
+                "{size:?}"
+            );
+            assert!(!runtime.state.repo_pr_history.open.loading, "{size:?}");
+            assert!(
+                !has_text_containing(&runtime, "not been fully loaded"),
+                "{size:?}"
+            );
+
+            runtime.update(|s, _| {
+                s.repo_pr_history = state::RepoPrHistory::default();
+                s.repo_pr_filter = state::RepoPrFilter::Open;
+                s.selected_pr = None;
+                assert!(s.ensure_repo_pr_pages());
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("repo-pr-history-loading").is_some(),
+                "{size:?}"
+            );
+            runtime.update(|s, _| {
+                assert!(s.apply(state::Msg::RepoPrHistoryPage {
+                    scope: repo.key(),
+                    status: state::RepoPrStatus::Open,
+                    page: 0,
+                    result: Err("network down".into()),
+                }));
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("repo-pr-history-retry").is_some(),
+                "open failure offers retry without dropping the queue at {size:?}"
+            );
+            assert!(
+                has_text_containing(&runtime, "Couldn't load the pull-request history."),
+                "{size:?}"
+            );
+            assert!(
+                !has_text_containing(&runtime, "not been fully loaded"),
+                "{size:?}"
+            );
+            assert!(!runtime.state.repo_pr_history.open.loading, "{size:?}");
+            assert!(
+                !runtime.state.ensure_repo_pr_pages(),
+                "an error waits for explicit retry at {size:?}"
+            );
+            click(&mut runtime, "repo-pr-history-retry");
+            assert!(runtime.state.repo_pr_history.open.loading, "{size:?}");
+            assert!(
+                runtime.state.repo_pr_history.open.error.is_none(),
+                "{size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+
+        // Render reads state only: a pending first page paints loading and starts no worker.
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut state = State::init();
+            fixtures::repository_files(&mut state);
+            state.backend = crate::backend::Backend::detect();
+            let repo = state
+                .selected_repo_ref()
+                .cloned()
+                .expect("selected repository");
+            for snapshot in state.snapshots.values_mut() {
+                snapshot.prs_open.retain(|pr| {
+                    pr.org_url != repo.org_url || pr.project != repo.project || pr.repo != repo.name
+                });
+            }
+            state.repo_mode = state::RepoMode::PullRequests;
+            state.repo_pr_filter = state::RepoPrFilter::Open;
+            state.repo_pr_history = state::RepoPrHistory::default();
+            state.selected_pr = None;
+            let runtime = render_state(state, size);
+            assert!(
+                !runtime.state.repo_pr_history.open.loading,
+                "render never starts the repository PR worker at {size:?}"
+            );
+            assert!(runtime.state.repo_pr_history.scope.is_empty(), "{size:?}");
+            assert!(
+                runtime.state.shared.drain().is_empty(),
+                "rendering a pending first page starts no work at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-pr-history-loading").is_some(),
+                "the pending first page still paints loading at {size:?}"
+            );
+            assert!(
+                !has_text_containing(&runtime, "not been fully loaded"),
+                "{size:?}"
+            );
+        }
+    }
+
+    #[test]
     fn repository_open_pages_show_missed_rows_and_footer_states() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repository_prs, size);
@@ -7528,10 +7685,10 @@ mod tests {
         }
         assert!(runtime.state.selected_pipeline.is_some());
         assert!(
-            runtime.state.run_view.is_none(),
-            "Enter on a focused run previews it in the inspector"
+            runtime.state.run_view.is_some(),
+            "Enter on a focused run opens run detail"
         );
-        assert!(runtime.find("pipeline-inspector-run").is_some());
+        assert!(runtime.find("screen-run").is_some());
 
         runtime.update(|state, _| state.set_screen(Screen::Releases));
         for _ in 0..3 {
@@ -11448,22 +11605,20 @@ mod tests {
         let mut runtime = render(fixtures::pipelines_overview);
         let catalog_run = run_in_list_key(&runtime.state, "Platform", 8842);
         click(&mut runtime, &catalog_run);
-        assert!(runtime.state.run_view.is_none());
         assert!(
             runtime
                 .state
-                .pipeline_preview
+                .run_view
                 .as_ref()
-                .is_some_and(|preview| preview.key.ends_with("|8842")),
-            "clicking a run previews it in the inspector"
+                .is_some_and(|view| view.key.ends_with("|8842")),
+            "clicking a run opens its detail"
         );
         assert_eq!(
             runtime.state.selected_pipeline.as_deref(),
             Some(definition_key(&runtime.state, "Platform", 101).as_str())
         );
-        assert!(runtime.find("pipeline-inspector-run").is_some());
-        click(&mut runtime, "pipeline-open-run");
         assert!(runtime.find("screen-run").is_some());
+        assert!(runtime.find("pipeline-inspector").is_none());
 
         click(&mut runtime, "nav-back");
         assert!(runtime.state.run_view.is_none());
@@ -11812,7 +11967,6 @@ mod tests {
             );
             assert!(runtime.state.run_view.is_none(), "no run detail opens");
             assert!(!runtime.state.pipeline_detail_open);
-            assert!(!runtime.state.pipeline_inspector_open);
         }
 
         // Runs list row.
@@ -11837,19 +11991,6 @@ mod tests {
         assert_branch(
             &mut detail,
             "pipeline-definition-subject-8842",
-            "Catalog",
-            "main",
-        );
-
-        // Inspector run subject.
-        let mut inspector = render(fixtures::pipelines_inspector_running);
-        assert_eq!(
-            element_role(&inspector, "pipeline-inspector-subject-8842"),
-            Some("link")
-        );
-        assert_branch(
-            &mut inspector,
-            "pipeline-inspector-subject-8842",
             "Catalog",
             "main",
         );
@@ -12351,12 +12492,16 @@ mod tests {
 
         let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
         click(&mut runtime, &catalog);
-        assert!(runtime.state.run_view.is_none());
-        assert!(runtime.find("screen-run").is_none());
-        assert!(runtime.find("pipeline-runs").is_none());
-        assert!(runtime.find("screen-pipeline-inspector").is_some());
-        assert!(runtime.find("pipeline-inspector-run").is_some());
-        assert!(runtime.find("pipeline-open-run").is_some());
+        assert!(
+            runtime
+                .state
+                .run_view
+                .as_ref()
+                .is_some_and(|view| view.key.ends_with("|8842")),
+            "clicking a run opens its detail directly"
+        );
+        assert!(runtime.find("screen-run").is_some());
+        assert!(runtime.find("pipeline-inspector").is_none());
         assert_eq!(
             runtime.state.selected_pipeline_run.as_deref(),
             Some(
@@ -12367,13 +12512,8 @@ mod tests {
                 .as_str()
             )
         );
-        click(&mut runtime, "pipeline-open-run");
-        assert!(runtime.state.run_view.is_some());
-        assert!(runtime.find("screen-run").is_some());
         click(&mut runtime, "nav-back");
         assert!(runtime.state.run_view.is_none());
-        assert!(runtime.find("screen-pipeline-inspector").is_some());
-        click(&mut runtime, "nav-back");
         assert!(runtime.find("pipeline-runs").is_some());
         assert_eq!(
             runtime.presented_focus_key(),
@@ -12417,29 +12557,20 @@ mod tests {
         let mut wide = render(fixtures::pipelines_overview);
         let gateway = run_in_list_key(&wide.state, "Platform", 3120);
         click(&mut wide, &gateway);
-        assert!(wide.state.run_view.is_none());
-        assert!(
-            wide.state
-                .pipeline_preview
-                .as_ref()
-                .is_some_and(|preview| preview.key.ends_with("|3120")),
-            "wide primary activation previews the run in the inspector"
-        );
-        assert!(wide.find("pipeline-tree").is_some());
-        assert!(wide.find("pipeline-runs").is_some());
-        assert!(wide.find("pipeline-inspector").is_some());
-        assert!(wide.find("pipeline-inspector-run").is_some());
-        click(&mut wide, "pipeline-open-run");
         assert!(
             wide.state
                 .run_view
                 .as_ref()
                 .is_some_and(|view| view.key.ends_with("|3120")),
-            "Open run in the inspector opens run detail"
+            "wide primary activation opens run detail"
         );
+        assert!(wide.find("screen-run").is_some());
+        assert!(wide.find("pipeline-inspector").is_none());
         click(&mut wide, "nav-back");
-        assert!(wide.find("pipeline-inspector").is_some());
-        assert!(wide.find("pipeline-inspector-run").is_some());
+        assert!(wide.state.run_view.is_none());
+        assert!(wide.find("pipeline-tree").is_some());
+        assert!(wide.find("pipeline-runs").is_some());
+        assert!(wide.find("pipeline-inspector").is_none());
 
         let gateway_leaf = format!(
             "pipeline-tree-pipeline-{}",
@@ -12474,7 +12605,7 @@ mod tests {
         );
     }
     #[test]
-    fn clicking_a_run_previews_inspector_and_focus_updates_it() {
+    fn activating_a_run_opens_detail_and_preserves_selection_on_back() {
         let mut runtime = render(fixtures::pipelines_overview);
         runtime.update(|state, _| {
             state.set_screen(Screen::Dashboard);
@@ -12483,22 +12614,13 @@ mod tests {
         for _ in 0..4 {
             runtime.frame(1.0 / 60.0);
         }
-        let selected = runtime
+        let first = runtime
             .presented_focus_key()
-            .expect("pipelines focuses the selected preview run")
+            .expect("pipelines focuses the first run")
             .to_owned();
-        assert!(selected.starts_with("pipeline-run-"), "{selected}");
-        assert_eq!(
-            runtime
-                .state
-                .selected_pipeline_run
-                .as_deref()
-                .map(str::to_string),
-            Some(format!(
-                "{}|{}|{}",
-                "https://dev.azure.com/contoso", "Platform", 3120
-            ))
-        );
+        assert!(first.starts_with("pipeline-run-"), "{first}");
+        assert!(runtime.find("pipeline-inspector").is_none());
+        assert!(runtime.state.shared.drain().is_empty());
 
         press(&mut runtime, plain_key(rune::Key::Down));
         runtime.frame(1.0 / 60.0);
@@ -12507,38 +12629,49 @@ mod tests {
             .expect("Down moves to the next run")
             .to_owned();
         assert!(focused.starts_with("pipeline-run-"), "{focused}");
-        assert_ne!(focused, selected);
-        let preview_key = runtime
-            .state
-            .pipeline_preview
-            .as_ref()
-            .map(|preview| preview.key.clone());
-        assert_eq!(
-            preview_key.as_deref(),
-            runtime.state.selected_pipeline_run.as_deref(),
-            "keyboard focus previews the focused run in the inspector"
+        assert_ne!(focused, first);
+        assert!(
+            runtime.state.run_view.is_none(),
+            "moving keyboard focus does not open or preview a run"
         );
-        assert!(runtime.find("pipeline-inspector-run").is_some());
+        assert!(runtime.state.shared.drain().is_empty());
 
         press(&mut runtime, plain_key(rune::Key::Enter));
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
-        assert!(
-            runtime.state.run_view.is_none(),
-            "Enter on a focused run previews it in the inspector rather than opening detail"
-        );
-        assert!(runtime.find("pipeline-inspector-run").is_some());
-        assert!(runtime.find("screen-run").is_none());
-        click(&mut runtime, "pipeline-open-run");
-        for _ in 0..3 {
+        let opened = runtime
+            .state
+            .run_view
+            .as_ref()
+            .map(|view| view.key.clone())
+            .expect("Enter opens run detail");
+        let focused_run = runtime
+            .state
+            .selected_pipeline_run
+            .clone()
+            .expect("run selection");
+        assert_eq!(opened, focused_run);
+        assert!(runtime.find("screen-run").is_some());
+        assert!(runtime.find("pipeline-inspector").is_none());
+
+        click(&mut runtime, "nav-back");
+        for _ in 0..4 {
             runtime.frame(1.0 / 60.0);
         }
-        assert!(
-            runtime.state.run_view.is_some(),
-            "the explicit Open run button opens the full detail"
+        assert!(runtime.state.run_view.is_none());
+        assert!(runtime.find("pipeline-runs").is_some());
+        assert_eq!(
+            runtime.state.selected_pipeline_run.as_deref(),
+            Some(focused_run.as_str()),
+            "Back restores the run list with the activated row selected"
         );
-        assert!(runtime.find("screen-run").is_some());
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some(focused.as_str()),
+            "Back restores focus to the activated row"
+        );
+        assert!(runtime.find("pipeline-inspector").is_none());
     }
     #[test]
     fn definition_shows_five_recent_runs_and_opens_the_selected_run() {
@@ -12923,11 +13056,18 @@ mod tests {
                     runtime.find("pipeline-tree").is_some(),
                     "wide layout keeps the project tree"
                 );
-                assert!(
-                    runtime.find("pipeline-inspector").is_some(),
-                    "wide layout replaces the definition placeholder with the inspector"
-                );
+                assert!(runtime.find("pipeline-inspector").is_none());
                 assert!(runtime.find("pipeline-detail").is_none());
+                let tree = keyed_rect(&runtime, "pipeline-tree");
+                let list = keyed_rect(&runtime, "pipeline-runs");
+                assert!(
+                    tree[0] + tree[2] <= list[0] + 0.5,
+                    "the run list fills the width beside the tree: {tree:?} {list:?}"
+                );
+                assert!(
+                    list[0] + list[2] >= width - 360.0,
+                    "the run list uses the available width at {width}×{height}: {list:?}"
+                );
             } else {
                 assert!(
                     runtime.find("pipeline-tree").is_none(),
@@ -12939,6 +13079,11 @@ mod tests {
                 );
                 assert!(runtime.find("pipeline-inspector").is_none());
                 assert!(runtime.find("pipeline-detail").is_none());
+                let list = keyed_rect(&runtime, "pipeline-runs");
+                assert!(
+                    list[0] >= 0.0 && list[0] + list[2] <= width + 0.5,
+                    "the compact run list spans the available width: {list:?}"
+                );
                 click(&mut runtime, "pipeline-compact-tree-toggle");
                 for _ in 0..30 {
                     runtime.frame(1.0 / 60.0);
@@ -12976,451 +13121,6 @@ mod tests {
         }
     }
     #[test]
-    fn pipeline_inspector_empty_state_is_quiet_without_fetch() {
-        let mut runtime = render(fixtures::pipelines_overview);
-        runtime.update(|state, _| {
-            state.selected_pipeline_run = None;
-            state.selected_pipeline = None;
-            state.pipeline_preview = None;
-        });
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        assert!(runtime.find("pipeline-inspector-default").is_some());
-        assert!(has_text(&runtime, "Select a run"));
-        assert!(has_text(
-            &runtime,
-            "See its status, actions and stages here."
-        ));
-        assert!(runtime.find("pipeline-inspector-run").is_none());
-        assert!(
-            keys_with_prefix(&runtime, "pipeline-inspector-attention").is_empty(),
-            "the empty inspector no longer mirrors the run list"
-        );
-        assert!(
-            keys_with_prefix(&runtime, "pipeline-inspector-pinned").is_empty(),
-            "pinned pipelines stay in the tree, not the inspector"
-        );
-        assert!(
-            runtime.state.shared.drain().is_empty(),
-            "the default inspector starts no worker work"
-        );
-
-        let gateway = run_in_list_key(&runtime.state, "Platform", 3120);
-        click(&mut runtime, &gateway);
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        assert!(
-            runtime.state.run_view.is_none(),
-            "selecting a run previews it in the inspector rather than opening detail"
-        );
-        assert!(runtime.find("pipeline-inspector-run").is_some());
-        assert!(runtime.find("pipeline-open-run").is_some());
-    }
-    #[test]
-    fn pipeline_inspector_briefs_failed_run_with_actions_stages_and_parameter_disclosure() {
-        let mut runtime = render(fixtures::pipelines_overview);
-        for key in [
-            "pipeline-inspector-header",
-            "pipeline-inspector-attention",
-            "pipeline-inspector-failure",
-            "pipeline-inspector-inspect-failure",
-            "pipeline-inspector-actions",
-            "pipeline-inspector-stages",
-            "pipeline-inspector-pipeline",
-            "pipeline-inspector-run-details-toggle",
-            "pipeline-inspector-parameters-toggle",
-            "pipeline-inspector-parameters",
-        ] {
-            assert!(runtime.find(key).is_some(), "missing {key}");
-        }
-        assert!(
-            runtime.find("pipeline-inspector-facts").is_none(),
-            "Run details starts collapsed in the briefing"
-        );
-        for label in ["Requested by", "Duration", "Queued", "Run ID"] {
-            assert!(
-                !has_text(&runtime, label),
-                "{label} stays hidden until Run details opens"
-            );
-        }
-        assert!(
-            has_text(&runtime, "deployRegion"),
-            "Parameters starts expanded in the briefing"
-        );
-        assert!(has_text(&runtime, "Build solution failed"));
-        assert!(has_text(&runtime, "Build FAILED."));
-        assert!(runtime.find("pipeline-open-run").is_some());
-        assert!(runtime.find("pipeline-inspector-rerun").is_some());
-        let open = element_info(&runtime, "pipeline-inspector-open-ado");
-        assert_eq!(open.label.as_deref(), Some("Open in Azure DevOps"));
-        assert_eq!(
-            open.help.as_deref(),
-            Some("Open this run in Azure DevOps in the default browser")
-        );
-        assert!(
-            !has_text(&runtime, "Open in Azure DevOps"),
-            "the inspector open action is icon-only"
-        );
-        assert!(runtime.find("pipeline-inspector-cancel").is_none());
-        assert!(runtime.find("pipeline-run").is_some());
-        assert!(runtime.find("pipeline-inspector-view-pipeline").is_some());
-        assert!(runtime.find("pipeline-inspector-pin").is_some());
-        let header_y = keyed_rect(&runtime, "pipeline-inspector-header")[1];
-        let failure_y = keyed_rect(&runtime, "pipeline-inspector-failure")[1];
-        let actions_y = keyed_rect(&runtime, "pipeline-inspector-actions")[1];
-        let stages_y = keyed_rect(&runtime, "pipeline-inspector-stages")[1];
-        let details_y = keyed_rect(&runtime, "pipeline-inspector-run-details-toggle")[1];
-        let parameters_y = keyed_rect(&runtime, "pipeline-inspector-parameters-toggle")[1];
-        let pipeline_y = keyed_rect(&runtime, "pipeline-inspector-pipeline")[1];
-        assert!(
-            header_y < failure_y
-                && failure_y < actions_y
-                && actions_y < stages_y
-                && stages_y < details_y
-                && details_y < parameters_y
-                && parameters_y < pipeline_y,
-            "the briefing leads with identity, attention, actions, stages, disclosures and the footer"
-        );
-
-        click(&mut runtime, "pipeline-inspector-run-details-toggle");
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        assert!(runtime.find("pipeline-inspector-facts").is_some());
-        assert!(
-            runtime.find("pipeline-inspector-parameters").is_some(),
-            "opening Run details leaves Parameters expanded"
-        );
-        for label in ["Requested by", "Duration", "Queued", "Run ID"] {
-            assert!(has_text(&runtime, label), "missing inspector fact {label}");
-        }
-        click(&mut runtime, "pipeline-inspector-run-details-toggle");
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        assert!(runtime.find("pipeline-inspector-facts").is_none());
-
-        let mut compact = render_sized(fixtures::pipelines_inspector_evidence, (1040.0, 680.0));
-        assert!(compact.find("screen-pipeline-inspector").is_some());
-        assert!(compact.find("pipeline-inspector-header").is_some());
-        assert!(compact.find("pipeline-inspector-actions").is_some());
-        assert!(compact.find("pipeline-open-run").is_some());
-        assert!(compact.find("pipeline-inspector-parameters").is_some());
-        assert!(compact.find("pipeline-inspector-facts").is_none());
-        click(&mut compact, "pipeline-inspector-run-details-toggle");
-        for _ in 0..3 {
-            compact.frame(1.0 / 60.0);
-        }
-        assert!(compact.find("pipeline-inspector-facts").is_some());
-        assert!(
-            text_fit_problems(&compact).is_empty(),
-            "compact inspector clips: {:#?}",
-            text_fit_problems(&compact)
-        );
-    }
-    #[test]
-    fn pipeline_inspector_running_failed_and_succeeded_attention_states() {
-        // Running: progress + Cancel open the existing cancel confirmation.
-        let mut running = render(fixtures::pipelines_inspector_running);
-        for key in [
-            "pipeline-inspector-progress",
-            "pipeline-inspector-cancel",
-            "pipeline-inspector-stages",
-            "pipeline-open-run",
-        ] {
-            assert!(running.find(key).is_some(), "missing running key {key}");
-        }
-        assert!(running.find("pipeline-inspector-failure").is_none());
-        assert!(running.find("pipeline-inspector-approval").is_none());
-        assert!(has_text(&running, "In progress"));
-        assert!(has_text(&running, "Build: 2/4 tasks"));
-        click(&mut running, "pipeline-inspector-cancel");
-        assert!(
-            running
-                .state
-                .confirm_cancel
-                .as_ref()
-                .is_some_and(|run| run.id == 8842)
-        );
-        assert!(running.find("cancel-modal").is_some());
-        press(&mut running, plain_key(rune::Key::Escape));
-        assert!(running.state.confirm_cancel.is_none());
-
-        // Healthy succeeded: no attention block at all.
-        let succeeded = render(fixtures::pipelines_inspector_succeeded);
-        assert!(succeeded.find("pipeline-inspector-attention").is_none());
-        assert!(succeeded.find("pipeline-inspector-failure").is_none());
-        assert!(succeeded.find("pipeline-inspector-progress").is_none());
-        assert!(succeeded.find("pipeline-inspector-approval").is_none());
-        assert!(succeeded.find("pipeline-inspector-stages").is_some());
-        assert!(succeeded.find("pipeline-inspector-actions").is_some());
-        assert!(
-            succeeded
-                .find("pipeline-inspector-run-details-toggle")
-                .is_some()
-        );
-        assert!(
-            succeeded
-                .find("pipeline-inspector-parameters-toggle")
-                .is_none()
-        );
-
-        // Loading: one quiet skeleton matches the briefing structure.
-        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let loading = render_sized(fixtures::pipelines_inspector_loading, size);
-            assert!(
-                loading.find("pipeline-inspector-loading").is_some(),
-                "{size:?}"
-            );
-            assert!(
-                loading.find("pipeline-inspector-stages").is_none(),
-                "{size:?}"
-            );
-            assert!(
-                loading.find("pipeline-inspector-facts").is_none(),
-                "{size:?}"
-            );
-            assert!(
-                loading.find("pipeline-inspector-parameters").is_none(),
-                "{size:?}"
-            );
-            assert!(
-                keys_with_prefix(&loading, "pipeline-inspector-loading").len() == 1,
-                "one skeleton composition, not a chain at {size:?}"
-            );
-            assert!(
-                text_fit_problems(&loading).is_empty(),
-                "loading inspector clips at {size:?}: {:#?}",
-                text_fit_problems(&loading)
-            );
-        }
-    }
-    #[test]
-    fn pipeline_inspector_failure_hint_opens_detail_on_timeline_with_inline_log() {
-        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let mut runtime = render_sized(fixtures::pipelines_overview, size);
-            if size.0 < 1180.0 {
-                let gateway = run_in_list_key(&runtime.state, "Platform", 3120);
-                click(&mut runtime, &gateway);
-                for _ in 0..3 {
-                    runtime.frame(1.0 / 60.0);
-                }
-            }
-            click(&mut runtime, "pipeline-inspector-inspect-failure");
-            for _ in 0..3 {
-                runtime.frame(1.0 / 60.0);
-            }
-            assert!(runtime.find("screen-run").is_some(), "{size:?}");
-            assert_eq!(
-                runtime.state.run_detail_tab,
-                state::RunDetailTab::Timeline,
-                "{size:?} Inspect failure stays on Timeline with the inline failed-step log"
-            );
-            assert!(runtime.find("run-timeline").is_some(), "{size:?}");
-            assert!(runtime.find("run-log").is_some(), "{size:?}");
-            assert!(
-                runtime.find("run-detail-tab-log").is_none(),
-                "{size:?} there is no separate Log tab"
-            );
-            assert!(
-                runtime.state.run_view.as_ref().is_some_and(|view| {
-                    !view.loading
-                        && view.error.is_none()
-                        && view
-                            .detail
-                            .as_ref()
-                            .is_some_and(|detail| detail.run.id == 3120)
-                }),
-                "{size:?} the preview detail is reused immediately"
-            );
-            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
-        }
-    }
-    #[test]
-    fn pipeline_inspector_disclosures_default_and_reset_when_selection_changes_and_keys_toggle() {
-        let mut runtime = render(fixtures::pipelines_overview);
-        assert!(!runtime.state.pipeline_inspector_details_open);
-        assert!(runtime.state.pipeline_inspector_parameters_open);
-        assert!(runtime.find("pipeline-inspector-facts").is_none());
-        assert!(runtime.find("pipeline-inspector-parameters").is_some());
-        runtime.update(|_, tx| tx.focus("pipeline-inspector-run-details-toggle", false));
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        press(&mut runtime, plain_key(rune::Key::Enter));
-        assert!(runtime.state.pipeline_inspector_details_open);
-        assert!(runtime.find("pipeline-inspector-facts").is_some());
-        runtime.update(|_, tx| tx.focus("pipeline-inspector-parameters-toggle", false));
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
-        assert!(!runtime.state.pipeline_inspector_parameters_open);
-        assert!(runtime.find("pipeline-inspector-parameters").is_none());
-        runtime.update(|_, tx| tx.focus("pipeline-inspector-parameters-toggle", false));
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        press(&mut runtime, plain_key(rune::Key::Enter));
-        assert!(runtime.state.pipeline_inspector_parameters_open);
-        assert!(runtime.find("pipeline-inspector-parameters").is_some());
-        runtime.update(|_, tx| tx.focus("pipeline-inspector-parameters-toggle", false));
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
-        assert!(!runtime.state.pipeline_inspector_parameters_open);
-        assert!(runtime.find("pipeline-inspector-parameters").is_none());
-
-        let current = run_in_list_key(&runtime.state, "Platform", 3120);
-        click(&mut runtime, &current);
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        assert!(
-            !runtime.state.pipeline_inspector_parameters_open,
-            "user-collapsed Parameters persists while the same run remains"
-        );
-
-        let catalog = run_in_list_key(&runtime.state, "Platform", 8842);
-        runtime.update(|_, tx| tx.focus(&catalog, false));
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        press(&mut runtime, plain_key(rune::Key::Enter));
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        assert!(!runtime.state.pipeline_inspector_details_open);
-        assert!(runtime.state.pipeline_inspector_parameters_open);
-        assert!(runtime.find("pipeline-inspector-facts").is_none());
-        runtime.update(|state, _| {
-            if let Some(preview) = state.pipeline_preview.as_mut() {
-                preview.loading = false;
-            }
-        });
-        for _ in 0..3 {
-            runtime.frame(1.0 / 60.0);
-        }
-        assert!(
-            runtime.find("pipeline-inspector-parameters").is_some(),
-            "a newly selected run shows Parameters expanded by default"
-        );
-    }
-    #[test]
-    fn pipeline_inspector_briefing_fits_both_themes_and_sizes_and_footer_actions_work() {
-        for (name, scene) in [
-            ("overview", fixtures::pipelines_overview as fn(&mut State)),
-            ("evidence", fixtures::pipelines_inspector_evidence),
-            ("expanded", fixtures::pipelines_inspector_expanded),
-            ("running", fixtures::pipelines_inspector_running),
-            ("succeeded", fixtures::pipelines_inspector_succeeded),
-            ("loading", fixtures::pipelines_inspector_loading),
-        ] {
-            for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
-                for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-                    let runtime = render_sized_theme(scene, size, theme);
-                    if name != "overview" || size.0 >= 1180.0 {
-                        assert!(
-                            runtime.find("pipeline-inspector").is_some(),
-                            "{name} shows the inspector for {theme:?} at {size:?}"
-                        );
-                    }
-                    let problems = text_fit_problems(&runtime);
-                    assert!(
-                        problems.is_empty(),
-                        "{name} clips for {theme:?} at {size:?}: {problems:#?}"
-                    );
-                    assert!(
-                        runtime.state.shared.drain().is_empty(),
-                        "{name} starts no work for {theme:?} at {size:?}"
-                    );
-                }
-            }
-        }
-
-        let mut runtime = render(fixtures::pipelines_overview);
-        click(&mut runtime, "pipeline-run");
-        assert_eq!(
-            runtime.state.trigger.as_ref().map(|form| form.pipeline_id),
-            Some(102),
-            "the footer Run pipeline opens the existing trigger dialog"
-        );
-        press(&mut runtime, plain_key(rune::Key::Escape));
-        assert!(runtime.state.trigger.is_none());
-
-        let pinned_before = runtime.state.is_favorite(
-            "pipeline",
-            "https://dev.azure.com/contoso",
-            "Platform",
-            "102",
-        );
-        click(&mut runtime, "pipeline-inspector-pin");
-        assert_ne!(
-            runtime.state.is_favorite(
-                "pipeline",
-                "https://dev.azure.com/contoso",
-                "Platform",
-                "102",
-            ),
-            pinned_before,
-            "the footer star toggles the pipeline pin"
-        );
-
-        click(&mut runtime, "pipeline-inspector-view-pipeline");
-        assert!(
-            runtime.find("pipeline-detail").is_some(),
-            "the footer Pipeline details action opens the definition surface"
-        );
-    }
-    #[test]
-    fn pipeline_inspector_keeps_identity_and_footer_pinned_while_body_scrolls() {
-        let mut runtime = render_sized(fixtures::pipelines_inspector_evidence, (1360.0, 500.0));
-        click(&mut runtime, "pipeline-inspector-run-details-toggle");
-        assert!(runtime.find("pipeline-inspector-parameters").is_some());
-        for _ in 0..30 {
-            runtime.frame(1.0 / 60.0);
-        }
-        let card = keyed_rect(&runtime, "pipeline-inspector");
-        let body = keyed_rect(&runtime, "pipeline-inspector-body");
-        let header_before = keyed_rect(&runtime, "pipeline-inspector-header");
-        let footer_before = keyed_rect(&runtime, "pipeline-inspector-pipeline");
-        let details_before = keyed_rect(&runtime, "pipeline-inspector-run-details-toggle");
-        assert!(
-            header_before[1] >= card[1] && header_before[1] < body[1],
-            "identity header sits above the scroll body: {header_before:?} {body:?}"
-        );
-        assert!(
-            footer_before[1] + footer_before[3] <= card[1] + card[3] + 0.5,
-            "pipeline footer stays inside the inspector: {footer_before:?} {card:?}"
-        );
-
-        let x = body[0] + body[2] / 2.0;
-        let y = body[1] + body[3] / 2.0;
-        runtime.pointer_move(x, y);
-        runtime.wheel(x, y, -220.0);
-        for _ in 0..30 {
-            runtime.frame(1.0 / 60.0);
-        }
-        let header_after = keyed_rect(&runtime, "pipeline-inspector-header");
-        let footer_after = keyed_rect(&runtime, "pipeline-inspector-pipeline");
-        let details_after = keyed_rect(&runtime, "pipeline-inspector-run-details-toggle");
-        assert!(
-            (header_after[1] - header_before[1]).abs() < 0.5,
-            "identity header stays put while the body scrolls: {header_before:?} -> {header_after:?}"
-        );
-        assert!(
-            (footer_after[1] - footer_before[1]).abs() < 0.5,
-            "pipeline footer stays pinned while the body scrolls: {footer_before:?} -> {footer_after:?}"
-        );
-        assert!(
-            details_after[1] < details_before[1] - 10.0,
-            "the lower body scrolls inside the inspector: {details_before:?} -> {details_after:?}"
-        );
-    }
-    #[test]
     fn pipeline_runs_associated_with_a_pr_navigate_to_it() {
         fn mark_run_pr(runtime: &mut Runtime<State>, run_id: i64, pr_id: i64) {
             runtime.update(|state, _| {
@@ -13435,14 +13135,6 @@ mod tests {
                     .run_view
                     .as_mut()
                     .and_then(|view| view.detail.as_mut())
-                    && detail.run.id == run_id
-                {
-                    detail.run.pr_id = Some(pr_id);
-                }
-                if let Some(detail) = state
-                    .pipeline_preview
-                    .as_mut()
-                    .and_then(|preview| preview.detail.as_mut())
                     && detail.run.id == run_id
                 {
                     detail.run.pr_id = Some(pr_id);
@@ -13488,32 +13180,6 @@ mod tests {
             );
             assert!(detail.find("pr-detail").is_some(), "{size:?}");
 
-            // Inspector action, including the compact inspector surface.
-            let mut inspector = render_sized(fixtures::pipelines_overview, size);
-            mark_run_pr(&mut inspector, 3120, 31915);
-            if size.0 < 1180.0 {
-                let row = run_in_list_key(&inspector.state, "Platform", 3120);
-                click(&mut inspector, &row);
-                for _ in 0..3 {
-                    inspector.frame(1.0 / 60.0);
-                }
-            }
-            assert!(
-                inspector.find("pipeline-inspector-open-pr").is_some(),
-                "inspector exposes its PR at {size:?}"
-            );
-            let inspector_urls = click_and_take_urls(&mut inspector, "pipeline-inspector-open-pr");
-            assert!(
-                inspector_urls.is_empty(),
-                "{size:?} inspector PR should navigate internally: {inspector_urls:?}"
-            );
-            assert_eq!(inspector.state.screen, Screen::Repositories, "{size:?}");
-            assert_eq!(
-                inspector.state.selected_pr_ref().map(|pr| pr.id),
-                Some(31915),
-                "{size:?}"
-            );
-
             // Run overflow menu action.
             let mut menu = render_sized(fixtures::pipelines_overview, size);
             mark_run_pr(&mut menu, 3120, 31915);
@@ -13539,100 +13205,7 @@ mod tests {
         }
     }
     #[test]
-    fn pipeline_inspector_and_run_detail_show_run_parameters() {
-        let mut overview = render(fixtures::pipelines_overview);
-        assert!(
-            overview
-                .find("pipeline-inspector-parameters-toggle")
-                .is_some()
-        );
-        assert!(
-            overview.find("pipeline-inspector-parameters").is_some(),
-            "parameters start expanded in the inspector"
-        );
-        click(&mut overview, "pipeline-inspector-parameters-toggle");
-        for _ in 0..3 {
-            overview.frame(1.0 / 60.0);
-        }
-        assert!(
-            overview.find("pipeline-inspector-parameters").is_none(),
-            "the parameters toggle still collapses the expanded list"
-        );
-        click(&mut overview, "pipeline-inspector-parameters-toggle");
-        for _ in 0..3 {
-            overview.frame(1.0 / 60.0);
-        }
-        assert!(overview.find("pipeline-inspector-parameters").is_some());
-        assert!(text_in_keyed_row(
-            &overview,
-            "deployRegion",
-            "pipeline-inspector-parameter-0"
-        ));
-        assert!(text_in_keyed_row(
-            &overview,
-            "westeurope",
-            "pipeline-inspector-parameter-0"
-        ));
-        assert!(text_in_keyed_row(
-            &overview,
-            "env",
-            "pipeline-inspector-parameter-1"
-        ));
-        assert!(text_in_keyed_row(
-            &overview,
-            "prod",
-            "pipeline-inspector-parameter-1"
-        ));
-        assert!(text_in_keyed_row(
-            &overview,
-            "runSmokeTests",
-            "pipeline-inspector-parameter-2"
-        ));
-        assert!(text_in_keyed_row(
-            &overview,
-            "true",
-            "pipeline-inspector-parameter-2"
-        ));
-        assert!(
-            !has_text(&overview, "system.debug"),
-            "system parameters are hidden by default"
-        );
-        assert!(
-            overview
-                .find("pipeline-inspector-parameters-system-toggle")
-                .is_some(),
-            "the parameters header offers an explicit system parameter option"
-        );
-        click(&mut overview, "pipeline-inspector-parameters-system-toggle");
-        for _ in 0..3 {
-            overview.frame(1.0 / 60.0);
-        }
-        assert!(overview.state.show_system_run_parameters);
-        assert!(text_in_keyed_row(
-            &overview,
-            "system.debug",
-            "pipeline-inspector-parameter-3"
-        ));
-        assert!(text_in_keyed_row(
-            &overview,
-            "false",
-            "pipeline-inspector-parameter-3"
-        ));
-        assert_eq!(
-            overview
-                .state
-                .db
-                .pref("show_system_run_parameters")
-                .unwrap()
-                .as_deref(),
-            Some("1")
-        );
-        assert!(has_text(&overview, "Hide system (2)"));
-        assert!(
-            overview.state.shared.drain().is_empty(),
-            "displaying run parameters starts no worker work"
-        );
-
+    fn run_detail_shows_run_parameters() {
         for (size, theme) in [
             ((1360.0, 860.0), state::ThemeChoice::Dark),
             ((1040.0, 680.0), state::ThemeChoice::Light),
@@ -13686,80 +13259,11 @@ mod tests {
         assert!(has_text(&empty, "No runtime parameters"));
     }
     #[test]
-    fn pipeline_preview_poll_is_lazy_and_ignores_stale_replies() {
-        let mut state = State::init();
-        fixtures::pipelines_overview(&mut state);
-        let preview = state.pipeline_preview.as_ref().expect("seeded preview");
-        let before_key = preview.key.clone();
-        let before_detail = preview.detail.clone().expect("seeded detail");
-        assert_eq!(before_detail.run.id, 3120);
-        let before_lines = preview.log.as_ref().expect("seeded log").lines.clone();
-
-        let mut stale = before_detail.clone();
-        stale.run.id = 9999;
-        stale.run.build_number = "stale".into();
-        assert!(state.apply(crate::state::Msg::RunPreviewDetail {
-            key: before_key.clone(),
-            request: 0,
-            result: Ok(stale),
-        }));
-        assert_eq!(
-            state
-                .pipeline_preview
-                .as_ref()
-                .and_then(|preview| preview.detail.as_ref())
-                .map(|detail| detail.run.id),
-            Some(3120),
-            "a stale preview detail reply is ignored"
-        );
-        assert!(state.apply(crate::state::Msg::RunPreviewLog {
-            key: before_key,
-            request: 0,
-            record: "6".into(),
-            cache_key: "stale-preview-cache".into(),
-            result: Ok(vec!["stale line".into()]),
-        }));
-        assert_eq!(
-            state
-                .pipeline_preview
-                .as_ref()
-                .and_then(|preview| preview.log.as_ref())
-                .map(|log| log.lines.clone()),
-            Some(before_lines),
-            "a stale preview log reply is ignored"
-        );
-
-        let live_run = state
-            .all_runs()
-            .into_iter()
-            .find(|run| run.id == 8842)
-            .cloned()
-            .expect("running Catalog run");
-        state.preview_pipeline_run(&live_run);
-        assert_eq!(
-            state.selected_pipeline_run.as_deref(),
-            Some(live_run.key().as_str())
-        );
-        assert_eq!(
-            state
-                .pipeline_preview
-                .as_ref()
-                .map(|preview| preview.key.as_str()),
-            Some(live_run.key().as_str())
-        );
-        let mut tx = rune::Tx::default();
-        state.poll(1.0, &mut tx);
-        assert!(
-            state.shared.drain().is_empty(),
-            "polling without a provider starts no worker or request"
-        );
-    }
-    #[test]
     fn pipelines_pages_fill_the_viewport_and_light_rows_stay_clean() {
         for (width, height) in [(1360.0, 860.0), (1040.0, 680.0)] {
             let runtime = render_sized(fixtures::pipelines_overview, (width, height));
             let keys: &[&str] = if width >= 1180.0 {
-                &["pipeline-tree", "pipeline-runs", "pipeline-inspector"]
+                &["pipeline-tree", "pipeline-runs"]
             } else {
                 &["pipeline-runs"]
             };
@@ -14018,35 +13522,19 @@ mod tests {
         assert!(runtime.state.trigger.is_none());
     }
     #[test]
-    fn pipeline_run_rows_show_state_hints_and_row_actions() {
+    fn pipeline_run_rows_show_statuses_and_row_actions() {
         let mut runtime = render(fixtures::pipelines_overview);
         let gateway_status = runtime
             .find("pipeline-run-status-https://dev.azure.com/contoso|Platform|3120")
             .is_some();
         assert!(gateway_status);
         assert!(
-            runtime
-                .elements()
-                .iter()
-                .any(|element| element.text.as_deref().is_some_and(|text| text
-                    .contains("Build solution")
-                    && text.contains("Build FAILED."))),
-            "the previewed failed run shows its failed task and error hint"
+            runtime.find("pipeline-inspector").is_none(),
+            "the overview has no inspector pane"
         );
         assert!(
-            runtime
-                .elements()
-                .iter()
-                .any(|element| element.text.as_deref()
-                    == Some("Run failed: Select the run to inspect the failure")),
-            "a failed run without loaded detail offers the select-run hint"
-        );
-        assert!(
-            runtime
-                .elements()
-                .iter()
-                .any(|element| element.text.as_deref() == Some("Select the run for live progress")),
-            "a running run without loaded detail shows its progress hint"
+            runtime.state.shared.drain().is_empty(),
+            "rendering the run list starts no preview reads"
         );
         assert!(runtime.find("pipeline-run-cancel-8842").is_some());
         assert!(runtime.find("pipeline-run-more-3120").is_some());
@@ -14085,7 +13573,7 @@ mod tests {
         assert!(runtime.state.confirm_cancel.is_none());
         assert!(
             runtime.state.shared.drain().is_empty(),
-            "row menus and hints never fetch"
+            "row menus never fetch"
         );
     }
     #[test]
@@ -15355,58 +14843,22 @@ mod tests {
             );
         }
 
-        let mut overview = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
-        overview.update(|state, _| {
-            let preview = state.pipeline_preview.as_mut().expect("run preview");
-            preview.log = None;
-            preview.detail.as_mut().expect("preview detail").records = stage_less_records(false);
-        });
-        for _ in 0..4 {
-            overview.frame(1.0 / 60.0);
-        }
-        assert!(
-            overview.find("pipeline-inspector-stages").is_none(),
-            "the inspector omits Stages when only the synthetic default stage exists"
-        );
-        assert!(overview.find("pipeline-inspector-failure").is_some());
-        assert!(has_text(&overview, "Build solution failed"));
-        assert!(!has_default_text(&overview));
-
-        let mut running = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
-        let run = running
-            .state
-            .all_runs()
-            .into_iter()
-            .find(|run| run.id == 8842)
-            .cloned()
-            .expect("running fixture run");
-        let key = run.key();
+        let mut running = render_sized(fixtures::pipelines_live, (1360.0, 860.0));
         running.update(|state, _| {
-            state.selected_pipeline = Some(format!(
-                "{}|{}|{}",
-                run.org_url, run.project, run.pipeline_id
-            ));
-            state.selected_pipeline_run = Some(key.clone());
-            state.pipeline_preview = Some(crate::state::RunPreview {
-                key: key.clone(),
-                detail: Some(crate::model::RunDetail {
-                    run: run.clone(),
-                    records: stage_less_records(true),
-                    fetched_at: String::new(),
-                    error: None,
-                    ..crate::model::RunDetail::default()
-                }),
-                loading: false,
-                error: None,
-                request: 1,
-                ..crate::state::RunPreview::default()
-            });
+            let detail = state
+                .run_view
+                .as_mut()
+                .and_then(|view| view.detail.as_mut())
+                .expect("running run detail");
+            detail.records = stage_less_records(true);
         });
         for _ in 0..4 {
             running.frame(1.0 / 60.0);
         }
-        assert!(running.find("pipeline-inspector-progress").is_some());
-        assert!(has_text(&running, "Run pipeline: 0/1 tasks"));
+        assert!(running.find("run-timeline").is_some());
+        assert!(running.find("run-stage-stepper").is_none());
+        assert!(running.find("run-record-implicit-task").is_some());
+        assert!(has_text(&running, "Run pipeline"));
         assert!(!has_default_text(&running));
     }
     #[test]
@@ -15938,10 +15390,15 @@ mod tests {
         }
         let gateway = run_in_list_key(&runtime.state, "Platform", 3120);
         click(&mut runtime, &gateway);
-        assert!(runtime.find("pipeline-inspector-run").is_some());
-        assert!(runtime.state.run_view.is_none());
-        click(&mut runtime, "pipeline-open-run");
         assert!(runtime.find("screen-run").is_some());
+        assert!(
+            runtime
+                .state
+                .run_view
+                .as_ref()
+                .is_some_and(|view| view.key.ends_with("|3120")),
+            "clicking a run opens detail directly"
+        );
         click(&mut runtime, "nav-back");
         for _ in 0..4 {
             runtime.frame(1.0 / 60.0);
@@ -15963,7 +15420,7 @@ mod tests {
                 .as_str()
             )
         );
-        assert!(runtime.find("pipeline-inspector-run").is_some());
+        assert!(runtime.find("pipeline-inspector").is_none());
         assert!(runtime.find("pipeline-project-filter-active").is_some());
     }
     #[test]
@@ -33769,6 +33226,126 @@ mod tests {
         }
     }
     #[test]
+    fn repository_refs_lists_protected_branches_first_with_filters_and_tags() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized_theme(fixtures::repository_branches, size, theme);
+                let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+                let key = state::branch_key(&repo.org_url, &repo.project, &repo.name);
+                let y = |runtime: &Runtime<State>, name: &str| {
+                    keyed_rect(runtime, &format!("repo-branch-{name}"))[1]
+                };
+                let main = y(&runtime, "main");
+                let release = y(&runtime, "release/2.4");
+                let feature = y(&runtime, "feature/catalog-cache");
+                let fix = y(&runtime, "fix/price-rounding");
+                assert!(
+                    main < release && release < feature && feature < fix,
+                    "protected branches lead ahead of alphabetically earlier unprotected names at {theme:?} {size:?}: {main}/{release}/{feature}/{fix}"
+                );
+                assert!(text_in_keyed_row(&runtime, "default", "repo-branch-main"));
+                assert!(text_in_keyed_row(&runtime, "protected", "repo-branch-main"));
+                assert!(text_in_keyed_row(
+                    &runtime,
+                    "protected",
+                    "repo-branch-release/2.4"
+                ));
+                assert!(!text_in_keyed_row(
+                    &runtime,
+                    "protected",
+                    "repo-branch-feature/catalog-cache"
+                ));
+                assert!(runtime.find("repo-branch-policy-main").is_some());
+                assert!(runtime.find("repo-branch-policy-release/2.4").is_some());
+                assert!(
+                    runtime
+                        .find("repo-branch-policy-feature/catalog-cache")
+                        .is_none()
+                );
+                assert!(
+                    text_in_keyed_row(&runtime, "12 ahead", "repo-branch-stats-release/2.4"),
+                    "branch stats stay attached to the reordered protected row at {theme:?} {size:?}"
+                );
+                let card = keyed_rect(&runtime, "repo-branches");
+                for name in [
+                    "main",
+                    "release/2.4",
+                    "feature/catalog-cache",
+                    "fix/price-rounding",
+                    "spike/search",
+                    "user/mara/availability-refactor-with-a-very-long-branch-name",
+                    "user/trojan/ado-links",
+                ] {
+                    let rect = keyed_rect(&runtime, &format!("repo-branch-{name}"));
+                    assert!(
+                        rect[0] >= card[0] - 0.5
+                            && rect[0] + rect[2] <= card[0] + card[2] + 1.0
+                            && rect[1] >= card[1] - 1.0
+                            && rect[1] + rect[3] <= size.1 + 0.5,
+                        "{name} stays inside the Refs card and window at {theme:?} {size:?}: {rect:?} in {card:?}"
+                    );
+                }
+
+                runtime.update(|s, _| {
+                    s.repo_branch_lists
+                        .get_mut(&key)
+                        .expect("branch list")
+                        .search = rune::TextEdit::new("e");
+                });
+                runtime.frame(0.0);
+                assert!(
+                    runtime.find("repo-branch-main").is_none(),
+                    "{theme:?} {size:?}"
+                );
+                let release = y(&runtime, "release/2.4");
+                let feature = y(&runtime, "feature/catalog-cache");
+                assert!(
+                    release < feature,
+                    "filtering keeps protected matches first at {theme:?} {size:?}: {release}/{feature}"
+                );
+                assert_eq!(
+                    runtime
+                        .state
+                        .repo_branch_list(&repo)
+                        .expect("branch list")
+                        .tab,
+                    crate::explorer::RepoBranchesTab::Branches
+                );
+
+                runtime.update(|s, _| {
+                    s.repo_branch_lists
+                        .get_mut(&key)
+                        .expect("branch list")
+                        .search = rune::TextEdit::default();
+                });
+                runtime.frame(0.0);
+                click(&mut runtime, "repo-branches-tab-tags");
+                assert!(
+                    runtime.find("repo-tags-list").is_some(),
+                    "{theme:?} {size:?}"
+                );
+                assert!(
+                    runtime.find("repo-branch-main").is_none(),
+                    "{theme:?} {size:?}"
+                );
+                assert!(
+                    runtime.find("repo-tag-v2.4.0").is_some(),
+                    "{theme:?} {size:?}"
+                );
+                assert_eq!(
+                    runtime
+                        .state
+                        .repo_branch_list(&repo)
+                        .expect("branch list")
+                        .tab,
+                    crate::explorer::RepoBranchesTab::Tags
+                );
+                assert!(runtime.state.shared.drain().is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn repository_branch_row_browses_files_at_the_selected_ref() {
         let mut runtime = render_sized(fixtures::repository_branches, (1360.0, 860.0));
         click(&mut runtime, "repo-branch-browse-feature/catalog-cache");
@@ -37850,89 +37427,247 @@ mod tests {
         );
     }
     #[test]
-    fn attention_center_counts_loaded_items_and_fits_both_sizes() {
-        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let runtime = render_sized(fixtures::attention, size);
-            let digest = attention::digest(&runtime.state);
-            assert_eq!(digest.total, 12);
-            let group_count = |kind: attention::AttentionKind| {
-                digest
-                    .groups
+    fn attention_center_counts_own_items_and_fits_both_sizes_and_themes() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_a11y(fixtures::attention, size, 1.0, false, theme);
+                let me = runtime.state.env.user.clone().expect("fixture user");
+                let digest = attention::digest(&runtime.state);
+                assert!(digest.user_known);
+                assert_eq!(digest.total, 7, "{theme:?} {size:?}");
+                let group_items = |kind: attention::AttentionKind| {
+                    digest
+                        .groups
+                        .iter()
+                        .find(|group| group.kind == kind)
+                        .map_or(&[][..], |group| group.items.as_slice())
+                };
+                let checks = group_items(attention::AttentionKind::FailedCheck);
+                assert_eq!(
+                    checks.len(),
+                    2,
+                    "failed checks cover the user's own and followed PRs"
+                );
+                let own_check = checks
                     .iter()
-                    .find(|group| group.kind == kind)
-                    .map_or(0, |group| group.items.len())
-            };
-            assert_eq!(
-                group_count(attention::AttentionKind::FailedCheck),
-                1,
-                "one failed build check in the fixture"
-            );
-            assert_eq!(
-                group_count(attention::AttentionKind::FailingRun),
-                runtime
-                    .state
-                    .all_runs()
+                    .find(|item| {
+                        matches!(
+                            &item.target,
+                            attention::AttentionTarget::PullRequest(pr) if pr.id == 31931
+                        )
+                    })
+                    .expect("failed check on the user's own PR");
+                assert_eq!(own_check.title, "Build: Gateway API");
+                assert!(matches!(
+                    &own_check.target,
+                    attention::AttentionTarget::PullRequest(pr) if pr.is_mine(Some(&me))
+                ));
+                let followed_check = checks
                     .iter()
-                    .filter(|run| run.failed())
-                    .count(),
-                "failing run count matches loaded failed runs"
-            );
-            assert_eq!(group_count(attention::AttentionKind::PendingApproval), 1);
-            assert_eq!(
-                group_count(attention::AttentionKind::UnreadPr),
-                runtime.state.unread_pr_activities().len(),
-                "unread count matches the loaded unread PRs"
-            );
-            assert_eq!(
-                digest.total,
-                digest
-                    .groups
-                    .iter()
-                    .map(|group| group.items.len())
-                    .sum::<usize>()
-            );
-            assert_eq!(
-                element_text(&runtime, "attention-count").as_deref(),
-                Some("12")
-            );
-            let button = element_info(&runtime, "attention-button");
-            assert_eq!(button.role, "button");
-            assert!(
-                button
-                    .label
-                    .as_deref()
-                    .is_some_and(|label| label.contains("Attention: 12 items")),
-                "button label: {:?}",
-                button.label
-            );
-            assert_eq!(element_role(&runtime, "attention-panel"), Some("dialog"));
-            for key in [
-                "attention-panel",
-                "attention-close",
-                "attention-group-failed-check",
-                "attention-group-failing-run",
-                "attention-group-pending-approval",
-                "attention-group-unread-pr",
-                "attention-group-count-failed-check",
-            ] {
+                    .find(|item| {
+                        matches!(
+                            &item.target,
+                            attention::AttentionTarget::PullRequest(pr) if pr.id == 31915
+                        )
+                    })
+                    .expect("failed check on the followed PR");
+                assert_eq!(followed_check.title, "Build: Catalog CI");
+                assert!(matches!(
+                    &followed_check.target,
+                    attention::AttentionTarget::PullRequest(pr)
+                        if !pr.is_mine(Some(&me)) && runtime.state.is_pr_followed(pr)
+                ));
+                for excluded in ["812", "1207", "31944"] {
+                    assert!(
+                        !checks.iter().any(
+                            |item| matches!(&item.target, attention::AttentionTarget::PullRequest(pr) if format!("{}", pr.id) == excluded)
+                        ),
+                        "unfollowed other-user PR {excluded} failed check is excluded"
+                    );
+                }
+
+                let runs = group_items(attention::AttentionKind::FailingRun);
+                assert_eq!(runs.len(), 1, "one failed run requested by the user");
                 assert!(
-                    runtime.find(key).is_some(),
-                    "{key} should render at {size:?}"
+                    matches!(&runs[0].target, attention::AttentionTarget::Run { run, .. } if run.id == 3121 && run.requested_by_me(Some(&me))),
+                    "failing runs only include runs the user triggered: {:?}",
+                    runs[0].target
+                );
+                assert!(
+                    runtime
+                        .state
+                        .all_runs()
+                        .iter()
+                        .filter(|run| run.failed())
+                        .count()
+                        > 1,
+                    "other users' failing runs are loaded but excluded"
+                );
+
+                let approvals = group_items(attention::AttentionKind::PendingApproval);
+                assert_eq!(
+                    approvals.len(),
+                    1,
+                    "only the approval assigned to the user is shown"
+                );
+                assert!(
+                    !approvals[0].key.contains("other-approval")
+                        && !approvals[0].meta.contains("Sam Okafor"),
+                    "another approver's pending approval is excluded: {:?}",
+                    approvals[0]
+                );
+                assert!(approvals[0].meta.contains("Alex Morgan"));
+
+                let unread = group_items(attention::AttentionKind::UnreadPr);
+                assert_eq!(
+                    unread.len(),
+                    3,
+                    "unread PRs cover authored and followed PRs"
+                );
+                assert!(
+                    unread.iter().all(|item| match &item.target {
+                        attention::AttentionTarget::PullRequest(pr) => {
+                            pr.is_mine(Some(&me)) || runtime.state.is_pr_followed(pr)
+                        }
+                        _ => false,
+                    }),
+                    "unread PRs only include authored or followed PRs: {:?}",
+                    unread
+                );
+                assert!(unread.iter().any(|item| item.key.contains("31931")));
+                assert!(unread.iter().any(|item| item.key.contains("31893")));
+                let followed_unread = unread
+                    .iter()
+                    .find(|item| item.key.contains("31915"))
+                    .expect("followed unread PR");
+                assert!(matches!(
+                    &followed_unread.target,
+                    attention::AttentionTarget::PullRequest(pr)
+                        if !pr.is_mine(Some(&me)) && runtime.state.is_pr_followed(pr)
+                ));
+                for excluded in ["812", "1207", "31944"] {
+                    assert!(
+                        !unread.iter().any(|item| item.key.contains(excluded)),
+                        "unfollowed unrelated unread PR {excluded} is excluded"
+                    );
+                }
+
+                assert_eq!(
+                    digest.total,
+                    digest
+                        .groups
+                        .iter()
+                        .map(|group| group.items.len())
+                        .sum::<usize>()
+                );
+                assert_eq!(
+                    element_text(&runtime, "attention-count").as_deref(),
+                    Some("7")
+                );
+                let button = element_info(&runtime, "attention-button");
+                assert_eq!(button.role, "button");
+                assert!(
+                    button.label.as_deref().is_some_and(|label| {
+                        label
+                            == "Attention: 7 items. 2 failed checks, 1 failed run, 1 pending approval, 3 unread pull requests."
+                    }),
+                    "button label: {:?}",
+                    button.label
+                );
+                assert_eq!(element_role(&runtime, "attention-panel"), Some("dialog"));
+                for key in [
+                    "attention-panel",
+                    "attention-close",
+                    "attention-group-failed-check",
+                    "attention-group-failing-run",
+                    "attention-group-pending-approval",
+                    "attention-group-unread-pr",
+                    "attention-group-count-failed-check",
+                ] {
+                    assert!(
+                        runtime.find(key).is_some(),
+                        "{key} should render at {size:?} {theme:?}"
+                    );
+                }
+                assert_eq!(
+                    element_text(&runtime, "attention-group-count-failed-check").as_deref(),
+                    Some("2")
+                );
+                assert_eq!(
+                    element_text(&runtime, "attention-group-count-failing-run").as_deref(),
+                    Some("1")
+                );
+                assert_eq!(
+                    element_text(&runtime, "attention-group-count-pending-approval").as_deref(),
+                    Some("1")
+                );
+                assert_eq!(
+                    element_text(&runtime, "attention-group-count-unread-pr").as_deref(),
+                    Some("3")
+                );
+                let panel = keyed_rect(&runtime, "attention-panel");
+                assert!(
+                    panel[0] >= 0.0
+                        && panel[1] >= 0.0
+                        && panel[0] + panel[2] <= size.0
+                        && panel[1] + panel[3] <= size.1,
+                    "attention panel fits {size:?} {theme:?}: {panel:?}"
+                );
+                let fit = text_fit_problems(&runtime);
+                assert!(
+                    fit.is_empty(),
+                    "attention text fits {size:?} {theme:?}: {fit:#?}"
+                );
+                assert!(runtime.find("attention-empty").is_none());
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "rendering the attention center starts no work"
                 );
             }
+        }
+    }
+    #[test]
+    fn attention_center_unknown_user_shows_no_items_and_an_honest_empty_state() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let runtime = render_sized(fixtures::attention_unknown, size);
+            let digest = attention::digest(&runtime.state);
+            assert!(!digest.user_known);
+            assert_eq!(digest.total, 0);
+            assert!(digest.groups.is_empty());
+            assert!(
+                !runtime.state.unread_pr_activities().is_empty()
+                    && runtime.state.all_runs().iter().any(|run| run.failed()),
+                "loaded items exist but are not attributed to an unknown user"
+            );
+            assert!(runtime.find("attention-count").is_none());
+            assert!(runtime.find("attention-empty").is_some());
+            assert!(runtime.find("attention-group-failed-check").is_none());
+            assert!(runtime.find("attention-group-unread-pr").is_none());
+            assert_eq!(
+                element_text(&runtime, "attention-empty-title").as_deref(),
+                Some("Sign in to see your items")
+            );
+            assert!(has_text(
+                &runtime,
+                "Your pull requests, failed checks, runs and approvals will appear here."
+            ));
+            let info = element_info(&runtime, "attention-button");
+            assert!(
+                info.label
+                    .as_deref()
+                    .is_some_and(|label| label == "Attention: sign in to see your items"),
+                "unknown-user button label: {:?}",
+                info.label
+            );
             let panel = keyed_rect(&runtime, "attention-panel");
             assert!(
                 panel[0] >= 0.0
                     && panel[1] >= 0.0
                     && panel[0] + panel[2] <= size.0
                     && panel[1] + panel[3] <= size.1,
-                "attention panel fits {size:?}: {panel:?}"
+                "unknown-user attention panel fits {size:?}: {panel:?}"
             );
-            assert!(runtime.find("attention-empty").is_none());
-            assert!(
-                runtime.state.shared.drain().is_empty(),
-                "rendering the attention center starts no work"
-            );
+            assert!(runtime.state.shared.drain().is_empty());
         }
     }
     #[test]
@@ -37997,7 +37732,11 @@ mod tests {
             unread_before,
             "opening the pull request marks its activity read"
         );
-        assert_eq!(after.total, digest.total - 1);
+        assert_eq!(
+            after.total,
+            digest.total - 2,
+            "leaving Pipelines drops the loaded run detail and its pending approval too"
+        );
         assert!(
             after
                 .groups
@@ -38255,6 +37994,7 @@ mod tests {
             for size in [(1360.0, 860.0), (1040.0, 680.0)] {
                 for (name, scene) in [
                     ("attention", fixtures::attention as fn(&mut State)),
+                    ("attention-unknown", fixtures::attention_unknown),
                     ("attention-clear", fixtures::attention_clear),
                     ("palette", fixtures::palette),
                     ("palette-empty", fixtures::palette_empty),
@@ -41468,7 +41208,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             click(&mut runtime, "pr-preset-trigger");
             click(&mut runtime, "pr-preset-delete-0");
             assert!(runtime.state.pr_presets.is_empty(), "{size:?}");
-            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+            assert!(
+                runtime.find("pr-presets-panel").is_some(),
+                "{size:?} deleting keeps the management panel open"
+            );
+            assert!(runtime.find("pr-preset-empty").is_some(), "{size:?}");
             assert_eq!(
                 runtime
                     .state
@@ -41625,6 +41369,39 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 Some("Merged view, project Platform, author alex@contoso.com, no grouping"),
                 "{size:?} chips carry the saved-view summary"
             );
+            for index in 0..6 {
+                assert!(
+                    runtime
+                        .find(&format!("pr-saved-view-more-{index}"))
+                        .is_none(),
+                    "{size:?} saved-view chip {index} has no options button"
+                );
+                assert!(
+                    runtime
+                        .find(&format!("pr-saved-view-chip-{index}"))
+                        .is_none(),
+                    "{size:?} saved-view chip {index} is one plain apply control"
+                );
+                assert!(
+                    runtime
+                        .find(&format!("pr-saved-view-menu-{index}"))
+                        .is_none(),
+                    "{size:?} saved-view chip {index} has no menu"
+                );
+            }
+            // Secondary click on a chip is not a management shortcut and never applies the view.
+            let chip = keyed_rect(&runtime, "pr-saved-view-0");
+            runtime.secondary_down(chip[0] + chip[2] * 0.5, chip[1] + chip[3] * 0.5);
+            runtime.secondary_up(chip[0] + chip[2] * 0.5, chip[1] + chip[3] * 0.5);
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                runtime.find("pr-preset-menu-card").is_none()
+                    && runtime.find("pr-preset-rename-card").is_none()
+                    && runtime.find("pr-presets-panel").is_none(),
+                "{size:?} right-click on a chip opens no menu or editor"
+            );
+            assert_eq!(runtime.state.pr_view, state::PrView::Open, "{size:?}");
+            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
             runtime.state.shared.drain();
             let in_flight = runtime.state.sync.in_flight;
             runtime.update(|s, _| s.pr_cursor = Some("stale".into()));
@@ -41836,6 +41613,28 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?} panel stays vertically inside the window: {panel:?}"
             );
             assert!(runtime.find("pr-preset-0").is_some(), "{size:?}");
+            assert!(runtime.find("pr-preset-19").is_some(), "{size:?}");
+            assert!(
+                runtime.find("pr-preset-list").is_some(),
+                "{size:?} the saved list scrolls inside the bounded panel"
+            );
+            let list = keyed_rect(&runtime, "pr-preset-list");
+            assert!(
+                list[1] + list[3] <= panel[1] + panel[3] + 0.5,
+                "{size:?} the saved list stays inside the panel: {list:?} vs {panel:?}"
+            );
+            assert!(
+                runtime.find("pr-preset-limit").is_some(),
+                "{size:?} the twenty-view limit is stated"
+            );
+            runtime.update(|s, _| {
+                s.pr_preset_name = rune::TextEdit::new("Overflow view");
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(
+                disabled(&runtime, "pr-preset-save"),
+                "{size:?} Save is disabled at the saved-view limit"
+            );
             click(&mut runtime, "pr-preset-trigger");
             assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
 
@@ -44706,155 +44505,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         }
     }
     #[test]
-    fn pipeline_inspector_shows_pending_approval_actions_and_evidence_link() {
-        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let mut runtime = render_sized(fixtures::pipelines_inspector_evidence, size);
-            let approval_id = runtime
-                .state
-                .pipeline_preview
-                .as_ref()
-                .and_then(|preview| preview.detail.as_ref())
-                .and_then(|detail| detail.approvals.first())
-                .map(|approval| approval.id.clone())
-                .expect("fixture pending approval");
-            assert!(
-                runtime.find("pipeline-inspector-approval").is_some(),
-                "{size:?}"
-            );
-            assert!(has_text(&runtime, "1 pending approval"), "{size:?}");
-            assert!(
-                has_text(&runtime, "Approve production deployment"),
-                "{size:?}"
-            );
-            let approve_key = format!("pipeline-inspector-approve-{approval_id}");
-            let reject_key = format!("pipeline-inspector-reject-{approval_id}");
-            assert!(runtime.find(&approve_key).is_some(), "{size:?}");
-            assert!(runtime.find(&reject_key).is_some(), "{size:?}");
-            assert!(
-                runtime
-                    .find("pipeline-inspector-pending-approvals")
-                    .is_some(),
-                "{size:?} the approval block keeps a way into evidence"
-            );
-            assert!(
-                runtime.find("pipeline-inspector-approvals").is_none(),
-                "{size:?} the inspector no longer duplicates approval cards"
-            );
-            assert!(
-                runtime.find("pipeline-inspector-tests").is_none(),
-                "{size:?} the inspector no longer duplicates test summaries"
-            );
-            assert!(
-                !has_text(&runtime, "Assigned to Marta Kovač, Alex Morgan"),
-                "{size:?}"
-            );
-            assert!(
-                !has_text(
-                    &runtime,
-                    "Approve the production deployment after verifying the smoke tests."
-                ),
-                "{size:?}"
-            );
-            let problems = text_fit_problems(&runtime);
-            assert!(
-                problems.is_empty(),
-                "inspector evidence clips at {size:?}: {problems:#?}"
-            );
-
-            // Inline Approve opens the shared approval confirmation without fetching.
-            click(&mut runtime, &approve_key);
-            for _ in 0..3 {
-                runtime.frame(1.0 / 60.0);
-            }
-            assert!(runtime.find("run-approval-modal").is_some(), "{size:?}");
-            assert!(
-                has_text(&runtime, "Approve production deployment?"),
-                "{size:?}"
-            );
-            assert!(
-                text_in_keyed_row(&runtime, "Approve", "run-approval-confirm"),
-                "{size:?}"
-            );
-            assert_eq!(
-                runtime
-                    .state
-                    .confirm_run_approval
-                    .as_ref()
-                    .map(|modal| modal.decision),
-                Some(crate::model::ApprovalDecision::Approve),
-                "{size:?}"
-            );
-            click(&mut runtime, "run-approval-confirm");
-            for _ in 0..3 {
-                runtime.frame(1.0 / 60.0);
-            }
-            assert!(
-                runtime.state.confirm_run_approval.is_some(),
-                "{size:?} a failed approval keeps the modal open"
-            );
-            assert!(runtime.find("run-approval-error").is_some(), "{size:?}");
-            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            for _ in 0..3 {
-                runtime.frame(1.0 / 60.0);
-            }
-            assert!(runtime.state.confirm_run_approval.is_none(), "{size:?}");
-
-            // Inline Reject uses the same modal and cancels without writing.
-            click(&mut runtime, &reject_key);
-            for _ in 0..3 {
-                runtime.frame(1.0 / 60.0);
-            }
-            assert!(
-                has_text(&runtime, "Reject production deployment?"),
-                "{size:?}"
-            );
-            assert!(
-                text_in_keyed_row(&runtime, "Reject", "run-approval-confirm"),
-                "{size:?}"
-            );
-            click(&mut runtime, "run-approval-cancel");
-            for _ in 0..3 {
-                runtime.frame(1.0 / 60.0);
-            }
-            assert!(runtime.state.confirm_run_approval.is_none(), "{size:?}");
-
-            click(&mut runtime, "pipeline-inspector-pending-approvals");
-            for _ in 0..3 {
-                runtime.frame(1.0 / 60.0);
-            }
-            assert!(runtime.find("screen-run").is_some(), "{size:?}");
-            assert!(runtime.find("run-approvals").is_some(), "{size:?}");
-            assert!(
-                has_text(&runtime, "Assigned to Marta Kovač, Alex Morgan"),
-                "{size:?}"
-            );
-            assert!(has_text(&runtime, "3 failed"), "{size:?}");
-            assert!(has_text(&runtime, "142 tests"), "{size:?}");
-            let reject_key = format!("run-approval-reject-{approval_id}");
-            runtime.update(|_, tx| tx.scroll_into_view(reject_key.clone()));
-            for _ in 0..4 {
-                runtime.frame(1.0 / 60.0);
-            }
-            click(&mut runtime, &reject_key);
-            for _ in 0..3 {
-                runtime.frame(1.0 / 60.0);
-            }
-            assert!(runtime.find("run-approval-modal").is_some(), "{size:?}");
-            assert!(
-                has_text(&runtime, "Reject production deployment?"),
-                "{size:?}"
-            );
-            assert!(
-                text_in_keyed_row(&runtime, "Reject", "run-approval-confirm"),
-                "{size:?}"
-            );
-            runtime.state.confirm_run_approval = None;
-            runtime.frame(0.0);
-            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
-        }
-    }
-    #[test]
     fn pipeline_evidence_unavailable_messages_are_concise() {
         let mut runtime = render_sized(fixtures::pipelines_evidence, (1360.0, 860.0));
         runtime.update(|state, _| {
@@ -45592,7 +45242,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         click(&mut runtime, "topbar-title");
         assert!(runtime.state.run_view.is_none());
         assert!(!runtime.state.pipeline_detail_open);
-        assert!(!runtime.state.pipeline_inspector_open);
         assert!(runtime.find("pipeline-runs").is_some());
         click(&mut runtime, "nav-back");
         assert!(runtime.state.run_view.is_some());
@@ -45901,7 +45550,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             (
                 "pipeline detail",
                 fixtures::pipelines_detail,
-                &["pipeline-detail-back", "pipeline-inspector-back"][..],
+                &["pipeline-detail-back"][..],
             ),
             ("pipeline run", fixtures::pipelines, &["run-back"][..]),
             (
@@ -46247,77 +45896,9 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
             assert!(runtime.state.jira_detail_open, "{size:?}");
             assert!(runtime.find("jira-issue-PROJ-41851").is_some(), "{size:?}");
-            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
-        }
-    }
-
-    #[test]
-    fn pipeline_inspector_disclosures_are_full_width_keyboard_rows() {
-        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
-            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-                let mut runtime =
-                    render_sized_theme(fixtures::pipelines_inspector_expanded, size, theme);
-                assert!(runtime.find("pipeline-inspector").is_some(), "{size:?}");
-                let disclosures = keyed_rect(&runtime, "pipeline-inspector-disclosures");
-                for (key, body_key, collapse_help, expand_help) in [
-                    (
-                        "pipeline-inspector-run-details-toggle",
-                        "pipeline-inspector-facts",
-                        "Hide Run details",
-                        "Show Run details",
-                    ),
-                    (
-                        "pipeline-inspector-parameters-toggle",
-                        "pipeline-inspector-parameters",
-                        "Hide Parameters",
-                        "Show Parameters",
-                    ),
-                ] {
-                    let row = element_info(&runtime, key);
-                    assert_eq!(row.role, "button", "{key} {theme:?} {size:?}");
-                    assert_eq!(row.expanded, Some(true), "{key} {theme:?} {size:?}");
-                    assert_eq!(row.help.as_deref(), Some(collapse_help));
-                    assert!(row.focusable, "{key} {theme:?} {size:?}");
-                    let rect = keyed_rect(&runtime, key);
-                    assert!(
-                        (rect[0] - disclosures[0]).abs() <= 1.0
-                            && (rect[2] - disclosures[2]).abs() <= 1.0,
-                        "{key} spans the full disclosure row: {rect:?} vs {disclosures:?}"
-                    );
-                    assert!(runtime.find(body_key).is_some(), "{key} starts expanded");
-
-                    click(&mut runtime, key);
-                    assert!(runtime.find(body_key).is_none(), "{key} collapses by click");
-                    let row = element_info(&runtime, key);
-                    assert_eq!(row.expanded, Some(false), "{key}");
-                    assert_eq!(row.help.as_deref(), Some(expand_help));
-
-                    focus_key(&mut runtime, key);
-                    assert!(element_info(&runtime, key).focused);
-                    assert!(
-                        element_info(&runtime, key).focus_visible,
-                        "{key} shows a visible keyboard focus state"
-                    );
-                    press(&mut runtime, plain_key(rune::Key::Enter));
-                    assert!(runtime.find(body_key).is_some(), "{key} expands by Enter");
-                    assert_eq!(element_info(&runtime, key).expanded, Some(true));
-
-                    focus_key(&mut runtime, key);
-                    press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
-                    assert!(runtime.find(body_key).is_none(), "{key} collapses by Space");
-                    focus_key(&mut runtime, key);
-                    press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
-                    assert!(runtime.find(body_key).is_some(), "{key} expands by Space");
-                }
-                assert!(
-                    runtime
-                        .find("pipeline-inspector-parameters-system-toggle")
-                        .is_some(),
-                    "Show system stays inside Parameters at {theme:?} {size:?}"
-                );
-                assert!(runtime.find("pipeline-inspector-parameters").is_some());
-                assert!(runtime.state.shared.drain().is_empty());
-            }
+            // Opening the create form above starts its background metadata read; drain any
+            // reply it posts instead of asserting the shared queue is empty here.
+            runtime.state.shared.drain();
         }
     }
 
@@ -47146,7 +46727,7 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
     }
 
     #[test]
-    fn pipeline_pin_controls_show_active_and_neutral_states_on_both_surfaces() {
+    fn pipeline_pin_control_shows_active_and_neutral_states() {
         let mut detail = render(fixtures::pipelines_detail);
         let pinned = element_info(&detail, "pipeline-detail-favourite");
         assert!(
@@ -47170,36 +46751,6 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         click(&mut detail, "pipeline-detail-favourite");
         settle(&mut detail);
         assert!(element_info(&detail, "pipeline-detail-favourite").fill.a > 0.0);
-
-        let mut inspector = render(fixtures::pipelines_inspector_running);
-        let pinned = element_info(&inspector, "pipeline-inspector-pin");
-        assert!(
-            pinned.fill.a > 0.0,
-            "pinned inspector star shows an active surface: {:?}",
-            pinned.fill
-        );
-        assert_eq!(pinned.help.as_deref(), Some("Unpin this pipeline"));
-        click(&mut inspector, "pipeline-inspector-pin");
-        settle(&mut inspector);
-        let unpinned = element_info(&inspector, "pipeline-inspector-pin");
-        assert!(unpinned.fill.a <= 0.0);
-        assert_eq!(
-            unpinned.help.as_deref(),
-            Some("Pin this pipeline in the tree and sidebar")
-        );
-
-        for scene in [
-            fixtures::pipelines_inspector_expanded as fn(&mut State),
-            fixtures::pipelines_inspector_succeeded,
-        ] {
-            let runtime = render(scene);
-            let pin = element_info(&runtime, "pipeline-inspector-pin");
-            assert!(pin.fill.a <= 0.0, "unpinned inspector star stays neutral");
-            assert_eq!(
-                pin.help.as_deref(),
-                Some("Pin this pipeline in the tree and sidebar")
-            );
-        }
     }
 
     #[test]
@@ -47711,42 +47262,34 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
 
     #[test]
     fn approval_confirmation_uses_action_specific_titles_and_confirm_labels() {
-        for (name, scene) in [
-            (
-                "evidence",
-                fixtures::pipelines_approval_confirm as fn(&mut State),
+        let runtime = render_sized(fixtures::pipelines_approval_confirm, (1360.0, 860.0));
+        assert!(runtime.find("run-approval-modal").is_some());
+        assert!(
+            has_text(&runtime, "Approve production deployment?"),
+            "modal title is action-specific"
+        );
+        assert!(
+            text_in_keyed_row(&runtime, "Approve", "run-approval-confirm"),
+            "confirm button matches the row action"
+        );
+        assert!(!has_text_containing(&runtime, "this check"));
+        assert!(!has_text_containing(&runtime, "Approve check"));
+        assert!(
+            has_text(
+                &runtime,
+                "Approve the production deployment after verifying the smoke tests."
             ),
-            ("inspector", fixtures::pipelines_inspector_approval_confirm),
-        ] {
-            let runtime = render_sized(scene, (1360.0, 860.0));
-            assert!(runtime.find("run-approval-modal").is_some(), "{name}");
-            assert!(
-                has_text(&runtime, "Approve production deployment?"),
-                "{name} modal title is action-specific"
-            );
-            assert!(
-                text_in_keyed_row(&runtime, "Approve", "run-approval-confirm"),
-                "{name} confirm button matches the row action"
-            );
-            assert!(!has_text_containing(&runtime, "this check"), "{name}");
-            assert!(!has_text_containing(&runtime, "Approve check"), "{name}");
-            assert!(
-                has_text(
-                    &runtime,
-                    "Approve the production deployment after verifying the smoke tests."
-                ),
-                "{name} keeps the instruction once"
-            );
-            let label_count = runtime
-                .elements()
-                .into_iter()
-                .filter(|element| element.text.as_deref() == Some("Approve production deployment"))
-                .count();
-            assert_eq!(
-                label_count, 1,
-                "{name} shows the deployment label only in the background evidence row, not as a duplicate body line"
-            );
-        }
+            "keeps the instruction once"
+        );
+        let label_count = runtime
+            .elements()
+            .into_iter()
+            .filter(|element| element.text.as_deref() == Some("Approve production deployment"))
+            .count();
+        assert_eq!(
+            label_count, 1,
+            "shows the deployment label only in the background evidence row, not as a duplicate body line"
+        );
 
         let mut state = State::init();
         fixtures::pipelines_evidence(&mut state);
@@ -49675,74 +49218,54 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
     }
     #[test]
-    fn pr_saved_view_chip_menu_renames_updates_reorders_and_deletes_without_applying() {
+    fn pr_saved_views_panel_renames_updates_reorders_and_deletes_without_applying() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::pull_requests_saved_views, size);
             runtime.state.shared.drain();
             let in_flight = runtime.state.sync.in_flight;
-            assert!(runtime.find("pr-saved-view-more-0").is_some(), "{size:?}");
+            let view_before = runtime.state.pr_view;
+            let authors_before = runtime.state.pr_authors.clone();
+            let group_before = runtime.state.pr_group;
+            assert!(runtime.find("pr-saved-view-more-0").is_none(), "{size:?}");
 
-            // Right-click opens the same menu without applying anything.
-            let chip = keyed_rect(&runtime, "pr-saved-view-0");
-            runtime.secondary_down(chip[0] + chip[2] * 0.35, chip[1] + chip[3] / 2.0);
-            runtime.secondary_up(chip[0] + chip[2] * 0.35, chip[1] + chip[3] / 2.0);
-            runtime.frame(1.0 / 60.0);
-            assert!(runtime.find("pr-preset-menu-card").is_some(), "{size:?}");
-            assert_eq!(runtime.state.pr_preset_menu, Some(0), "{size:?}");
+            click(&mut runtime, "pr-preset-trigger");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            assert!(runtime.find("pr-preset-0").is_some(), "{size:?}");
+            assert!(runtime.find("pr-preset-rename-0").is_some(), "{size:?}");
+            assert_eq!(
+                element_role(&runtime, "pr-preset-0"),
+                Some("button"),
+                "{size:?}"
+            );
+            assert!(element_info(&runtime, "pr-preset-0").focusable, "{size:?}");
             assert!(
-                runtime.state.pr_authors.is_empty(),
-                "{size:?} right-click never applies"
+                element_info(&runtime, "pr-preset-rename-0").focusable,
+                "{size:?}"
             );
-            assert_eq!(runtime.state.pr_view, state::PrView::Open, "{size:?}");
-            assert_eq!(
-                runtime.presented_focus_key(),
-                Some("pr-saved-view-menu-rename"),
-                "{size:?} menu opens on its first item"
+            assert!(disabled(&runtime, "pr-preset-move-up-0"), "{size:?}");
+            let last = runtime.state.pr_presets.len() - 1;
+            assert!(
+                disabled(&runtime, &format!("pr-preset-move-down-{last}")),
+                "{size:?}"
             );
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            assert!(runtime.state.pr_preset_menu.is_none(), "{size:?}");
-            assert_ne!(
-                runtime.presented_focus_key(),
-                Some("pr-saved-view-menu-rename"),
-                "{size:?} Escape leaves the closed menu"
+            assert!(!disabled(&runtime, "pr-preset-move-down-0"), "{size:?}");
+            assert!(!disabled(&runtime, "pr-preset-move-up-1"), "{size:?}");
+            assert!(
+                disabled(&runtime, "pr-preset-update-3"),
+                "{size:?} the matching view cannot be updated with the same filters"
             );
+            assert!(!disabled(&runtime, "pr-preset-update-0"), "{size:?}");
 
-            // The overflow button opens the menu too; opening it never applies the saved view.
-            click(&mut runtime, "pr-saved-view-more-0");
-            assert!(runtime.find("pr-preset-menu-card").is_some(), "{size:?}");
-            assert!(runtime.state.pr_authors.is_empty(), "{size:?}");
-            assert_eq!(
-                runtime.presented_focus_key(),
-                Some("pr-saved-view-menu-rename"),
-                "{size:?}"
+            // Update replaces the saved snapshot with the current inbox state without applying or
+            // closing the panel.
+            click(&mut runtime, "pr-preset-update-0");
+            assert!(
+                runtime.find("pr-presets-panel").is_some(),
+                "{size:?} update keeps the panel open"
             );
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            assert!(runtime.state.pr_preset_menu.is_none(), "{size:?}");
-            assert_eq!(
-                runtime.presented_focus_key(),
-                Some("pr-saved-view-more-0"),
-                "{size:?} Escape returns focus to the chip's menu button"
-            );
-            click(&mut runtime, "pr-saved-view-more-0");
-            assert_eq!(
-                runtime.presented_focus_key(),
-                Some("pr-saved-view-menu-rename"),
-                "{size:?}"
-            );
-            assert!(!disabled(&runtime, "pr-saved-view-menu-update"), "{size:?}");
-            press(&mut runtime, plain_key(rune::Key::Down));
-            assert_eq!(
-                runtime.presented_focus_key(),
-                Some("pr-saved-view-menu-update"),
-                "{size:?}"
-            );
-            press(&mut runtime, plain_key(rune::Key::Enter));
-            assert!(runtime.state.pr_preset_menu.is_none(), "{size:?}");
-            assert_eq!(
-                runtime.presented_focus_key(),
-                Some("pr-saved-view-more-0"),
-                "{size:?} update closes the menu and restores focus to the chip menu button"
-            );
+            assert_eq!(runtime.state.pr_view, view_before, "{size:?}");
+            assert_eq!(runtime.state.pr_authors, authors_before, "{size:?}");
+            assert_eq!(runtime.state.pr_group, group_before, "{size:?}");
             assert_eq!(runtime.state.pr_presets[0].name, "Review queue", "{size:?}");
             assert!(
                 runtime.state.pr_presets[0].authors.is_empty(),
@@ -49755,6 +49278,12 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                     .pr_preset_matches(&runtime.state.pr_presets[0]),
                 "{size:?} update makes the preset match every saved field"
             );
+            assert!(disabled(&runtime, "pr-preset-update-0"), "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-preset-0"),
+                "{size:?} update returns focus to the row"
+            );
             let persisted = state::parse_pr_filter_presets(
                 &runtime
                     .state
@@ -49765,43 +49294,21 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
             assert!(persisted[0].authors.is_empty(), "{size:?} update persists");
 
-            // Boundary moves are disabled rather than hidden.
-            let scroll_chip = |runtime: &mut Runtime<State>, index: usize| {
-                runtime.update(|_, tx| tx.scroll_into_view(format!("pr-saved-view-more-{index}")));
-                settle(runtime);
-            };
-            click(&mut runtime, "pr-saved-view-more-0");
-            assert!(
-                disabled(&runtime, "pr-saved-view-menu-move-left"),
-                "{size:?}"
-            );
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            let last = runtime.state.pr_presets.len() - 1;
-            scroll_chip(&mut runtime, last);
-            click(&mut runtime, &format!("pr-saved-view-more-{last}"));
-            assert!(
-                disabled(&runtime, "pr-saved-view-menu-move-right"),
-                "{size:?}"
-            );
-            press(&mut runtime, plain_key(rune::Key::Escape));
-
-            // Reorder moves the preset and persists the new order.
+            // Reordering persists and updates the chip strip immediately.
             let before: Vec<String> = runtime
                 .state
                 .pr_presets
                 .iter()
                 .map(|preset| preset.name.clone())
                 .collect();
-            scroll_chip(&mut runtime, 2);
-            click(&mut runtime, "pr-saved-view-more-2");
-            click(&mut runtime, "pr-saved-view-menu-move-left");
-            assert_eq!(runtime.state.pr_preset_menu, None, "{size:?}");
-            assert_eq!(runtime.state.pr_presets[1].name, before[2], "{size:?}");
-            assert_eq!(runtime.state.pr_presets[2].name, before[1], "{size:?}");
+            click(&mut runtime, "pr-preset-move-down-0");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            assert_eq!(runtime.state.pr_presets[1].name, before[0], "{size:?}");
+            assert_eq!(runtime.state.pr_presets[0].name, before[1], "{size:?}");
             assert_eq!(
                 runtime.presented_focus_key(),
-                Some("pr-saved-view-more-1"),
-                "{size:?} focus follows the moved chip"
+                Some("pr-preset-move-down-1"),
+                "{size:?} focus follows the moved row"
             );
             let persisted = state::parse_pr_filter_presets(
                 &runtime
@@ -49811,13 +49318,43 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                     .unwrap()
                     .unwrap_or_default(),
             );
-            assert_eq!(persisted[1].name, before[2], "{size:?} order persisted");
+            assert_eq!(persisted[0].name, before[1], "{size:?} order persisted");
+            assert_eq!(persisted[1].name, before[0], "{size:?} order persisted");
+            assert_eq!(
+                element_text(&runtime, "pr-saved-view-0-label").as_deref(),
+                Some(before[1].as_str()),
+                "{size:?} chips follow panel order immediately"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-saved-view-1-label").as_deref(),
+                Some(before[0].as_str()),
+                "{size:?}"
+            );
 
-            // Rename through the inline editor with real typing and Enter.
-            scroll_chip(&mut runtime, 0);
-            click(&mut runtime, "pr-saved-view-more-0");
-            click(&mut runtime, "pr-saved-view-menu-rename");
-            assert!(runtime.find("pr-preset-rename-card").is_some(), "{size:?}");
+            click(&mut runtime, "pr-preset-move-up-1");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
+            assert_eq!(runtime.state.pr_presets[0].name, before[0], "{size:?}");
+            assert_eq!(runtime.state.pr_presets[1].name, before[1], "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-preset-rename-0"),
+                "{size:?} reaching the top boundary returns focus to the row's Rename action"
+            );
+            assert!(disabled(&runtime, "pr-preset-move-up-0"), "{size:?}");
+            assert_eq!(
+                element_text(&runtime, "pr-saved-view-0-label").as_deref(),
+                Some(before[0].as_str()),
+                "{size:?}"
+            );
+
+            // Rename opens the inline editor inside the panel; Enter commits the trimmed name.
+            click(&mut runtime, "pr-preset-rename-0");
+            assert!(
+                runtime.find("pr-presets-panel").is_some(),
+                "{size:?} rename keeps the panel open"
+            );
+            assert!(runtime.find("pr-preset-rename-input").is_some(), "{size:?}");
+            assert_eq!(runtime.state.pr_view, view_before, "{size:?}");
             assert!(
                 runtime
                     .presented_focus_key()
@@ -49826,25 +49363,34 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 runtime.presented_focus_key()
             );
             runtime.update(|s, _| {
-                s.pr_preset_rename.as_mut().expect("rename open").name = rune::TextEdit::default();
+                let name = &mut s.pr_preset_rename.as_mut().expect("rename open").name;
+                name.text.clear();
+                name.anchor = 0;
+                name.focus = 0;
             });
             runtime.frame(1.0 / 60.0);
             assert!(disabled(&runtime, "pr-preset-rename-save"), "{size:?}");
             press(&mut runtime, plain_key(rune::Key::Enter));
             assert!(
                 runtime.state.pr_preset_rename.is_some(),
-                "{size:?} empty no-op"
+                "{size:?} empty rename stays open"
             );
             type_text(&mut runtime, "Renamed view");
             runtime.frame(1.0 / 60.0);
             assert!(!disabled(&runtime, "pr-preset-rename-save"), "{size:?}");
             press(&mut runtime, plain_key(rune::Key::Enter));
             assert!(runtime.state.pr_preset_rename.is_none(), "{size:?}");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
             assert_eq!(runtime.state.pr_presets[0].name, "Renamed view", "{size:?}");
             assert_eq!(
                 runtime.presented_focus_key(),
-                Some("pr-saved-view-more-0"),
-                "{size:?}"
+                Some("pr-preset-rename-0"),
+                "{size:?} save returns focus to the row's Rename action"
+            );
+            assert_eq!(
+                element_text(&runtime, "pr-saved-view-0-label").as_deref(),
+                Some("Renamed view"),
+                "{size:?} rename updates the chip label"
             );
             let persisted = state::parse_pr_filter_presets(
                 &runtime
@@ -49859,12 +49405,10 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 "{size:?} rename persists"
             );
 
-            // Duplicate names are refused with the same error as Save current view; empty names
-            // keep Save disabled; Cancel/Escape leave the preset unchanged.
+            // Duplicate names are refused inline and clear as soon as the field changes again;
+            // empty names keep Save disabled; Cancel leaves the preset untouched.
             let duplicate = runtime.state.pr_presets[1].name.clone();
-            scroll_chip(&mut runtime, 0);
-            click(&mut runtime, "pr-saved-view-more-0");
-            click(&mut runtime, "pr-saved-view-menu-rename");
+            click(&mut runtime, "pr-preset-rename-0");
             runtime.update(|s, _| {
                 s.pr_preset_rename.as_mut().expect("rename open").name =
                     rune::TextEdit::new(duplicate.clone());
@@ -49890,6 +49434,18 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                     .is_some_and(|toast| toast.error && toast.text.contains("already exists")),
                 "{size:?}"
             );
+            runtime.update(|_, tx| tx.focus("pr-preset-rename-input", false));
+            runtime.frame(1.0 / 60.0);
+            press(&mut runtime, plain_key(rune::Key::Backspace));
+            assert!(
+                runtime
+                    .state
+                    .pr_preset_rename
+                    .as_ref()
+                    .is_some_and(|rename| rename.error.is_none()),
+                "{size:?} editing the name clears the inline duplicate error"
+            );
+            assert!(runtime.find("pr-preset-rename-error").is_none(), "{size:?}");
             runtime.update(|s, _| {
                 s.pr_preset_rename.as_mut().expect("rename open").name = rune::TextEdit::new("   ");
             });
@@ -49898,16 +49454,15 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             click(&mut runtime, "pr-preset-rename-cancel");
             assert!(runtime.state.pr_preset_rename.is_none(), "{size:?}");
             assert_eq!(runtime.state.pr_presets[0].name, "Renamed view", "{size:?}");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
             assert_eq!(
                 runtime.presented_focus_key(),
-                Some("pr-saved-view-more-0"),
-                "{size:?}"
+                Some("pr-preset-rename-0"),
+                "{size:?} Cancel returns focus to the row's Rename action"
             );
 
-            // Escape cancels the rename editor, leaves the name untouched and returns focus.
-            click(&mut runtime, "pr-saved-view-more-0");
-            click(&mut runtime, "pr-saved-view-menu-rename");
-            assert!(runtime.find("pr-preset-rename-card").is_some(), "{size:?}");
+            // Escape cancels only the rename; a second Escape closes the panel.
+            click(&mut runtime, "pr-preset-rename-0");
             runtime.update(|s, _| {
                 s.pr_preset_rename.as_mut().expect("rename open").name =
                     rune::TextEdit::new("Unsaved rename");
@@ -49918,22 +49473,34 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 runtime.state.pr_preset_rename.is_none(),
                 "{size:?} Escape closes rename"
             );
+            assert!(
+                runtime.find("pr-presets-panel").is_some(),
+                "{size:?} Escape keeps the management panel open"
+            );
             assert_eq!(
                 runtime.state.pr_presets[0].name, "Renamed view",
                 "{size:?} Escape leaves the saved name untouched"
             );
             assert_eq!(
                 runtime.presented_focus_key(),
-                Some("pr-saved-view-more-0"),
-                "{size:?} Escape returns focus to the chip menu button"
+                Some("pr-preset-rename-0"),
+                "{size:?} Escape returns focus to the row's Rename action"
+            );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-preset-trigger"),
+                "{size:?} second Escape returns focus to Views"
             );
 
-            // Delete removes the saved view and keeps the current filters untouched.
-            let view_before = runtime.state.pr_view;
-            let authors_before = runtime.state.pr_authors.clone();
-            scroll_chip(&mut runtime, 0);
-            click(&mut runtime, "pr-saved-view-more-0");
-            click(&mut runtime, "pr-saved-view-menu-delete");
+            // Delete removes the saved view, keeps the panel open and keeps current filters.
+            click(&mut runtime, "pr-preset-trigger");
+            click(&mut runtime, "pr-preset-delete-0");
+            assert!(
+                runtime.find("pr-presets-panel").is_some(),
+                "{size:?} delete keeps the management panel open"
+            );
             assert_eq!(runtime.state.pr_presets.len(), 5, "{size:?}");
             assert!(
                 runtime
@@ -49945,6 +49512,11 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             );
             assert_eq!(runtime.state.pr_view, view_before, "{size:?}");
             assert_eq!(runtime.state.pr_authors, authors_before, "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-preset-rename-0"),
+                "{size:?} delete focuses the next row"
+            );
             assert_eq!(
                 state::parse_pr_filter_presets(
                     &runtime
@@ -49958,12 +49530,12 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 5,
                 "{size:?} delete persists"
             );
-            assert!(!runtime.state.pr_presets_open, "{size:?}");
             assert!(
                 runtime.state.shared.drain().is_empty(),
-                "{size:?} chip management starts no worker work"
+                "{size:?} panel management starts no worker work"
             );
             assert_eq!(runtime.state.sync.in_flight, in_flight, "{size:?}");
+            assert!(!runtime.state.pr_inbox_history.loading, "{size:?}");
         }
     }
     #[test]
@@ -50257,19 +49829,31 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
     #[test]
     fn new_pr_workflow_scenes_render_without_work() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let menu = render_sized(fixtures::pull_requests_saved_view_menu, size);
-            assert!(menu.find("pr-preset-menu-card").is_some(), "{size:?}");
-            assert_eq!(menu.state.pr_preset_menu, Some(2), "{size:?}");
+            let panel = render_sized(fixtures::pull_requests_saved_views_panel, size);
+            assert!(panel.find("pr-presets-panel").is_some(), "{size:?}");
+            assert!(panel.find("pr-preset-rename-input").is_some(), "{size:?}");
             assert!(
-                menu.state.pr_authors.is_empty(),
+                panel.find("pr-preset-2").is_none(),
+                "{size:?} renaming row is the editor"
+            );
+            assert!(panel.find("pr-preset-move-up-0").is_some(), "{size:?}");
+            assert!(panel.find("pr-preset-move-down-0").is_some(), "{size:?}");
+            assert!(panel.find("pr-preset-update-0").is_some(), "{size:?}");
+            assert!(panel.find("pr-preset-delete-0").is_some(), "{size:?}");
+            assert!(panel.find("pr-preset-save").is_some(), "{size:?}");
+            assert!(panel.find("pr-saved-view-more-0").is_none(), "{size:?}");
+            assert!(panel.state.pr_presets_open, "{size:?}");
+            assert!(panel.state.pr_preset_rename.is_some(), "{size:?}");
+            assert!(
+                panel.state.pr_authors.is_empty(),
                 "{size:?} scene never applies the view"
             );
-            assert!(menu.state.shared.drain().is_empty(), "{size:?}");
+            assert!(panel.state.shared.drain().is_empty(), "{size:?}");
 
-            let rename = render_sized(fixtures::pull_requests_saved_view_rename, size);
-            assert!(rename.find("pr-preset-rename-card").is_some(), "{size:?}");
-            assert!(rename.state.pr_preset_rename.is_some(), "{size:?}");
-            assert!(rename.state.shared.drain().is_empty(), "{size:?}");
+            let light = render_sized(fixtures::pull_requests_saved_views_panel_light, size);
+            assert_eq!(light.state.theme, state::ThemeChoice::Light, "{size:?}");
+            assert!(light.find("pr-presets-panel").is_some(), "{size:?}");
+            assert!(light.state.shared.drain().is_empty(), "{size:?}");
 
             let filters = render_sized(fixtures::pull_requests_active_filters, size);
             assert!(filters.find("pr-filter-summary").is_some(), "{size:?}");
@@ -50388,27 +49972,30 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             }
 
             // Update is disabled only on full equality; changing the search alone enables it.
-            click(&mut runtime, "pr-saved-view-more-0");
+            click(&mut runtime, "pr-preset-trigger");
+            assert!(runtime.find("pr-presets-panel").is_some(), "{size:?}");
             assert!(
-                disabled(&runtime, "pr-saved-view-menu-update"),
-                "{size:?} full equality disables Update"
+                disabled(&runtime, "pr-preset-update-0"),
+                "{size:?} full equality disables Update in the Views panel"
             );
-            press(&mut runtime, plain_key(rune::Key::Escape));
             runtime.update(|s, _| {
                 s.search = rune::TextEdit::new("catalog");
                 s.pr_followed_only = false;
             });
             runtime.frame(1.0 / 60.0);
-            click(&mut runtime, "pr-saved-view-more-0");
             assert!(
-                !disabled(&runtime, "pr-saved-view-menu-update"),
+                !disabled(&runtime, "pr-preset-update-0"),
                 "{size:?} search/followed mismatch enables Update"
             );
-            click(&mut runtime, "pr-saved-view-menu-update");
+            click(&mut runtime, "pr-preset-update-0");
+            assert!(
+                runtime.find("pr-presets-panel").is_some(),
+                "{size:?} update keeps the Views panel open"
+            );
             assert_eq!(
                 runtime.presented_focus_key(),
-                Some("pr-saved-view-more-0"),
-                "{size:?} update returns focus to the chip menu button"
+                Some("pr-preset-0"),
+                "{size:?} update returns focus to the saved view row"
             );
             let persisted = state::parse_pr_filter_presets(
                 &runtime
@@ -50427,6 +50014,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                     .pr_preset_matches(&runtime.state.pr_presets[0]),
                 "{size:?}"
             );
+            press(&mut runtime, plain_key(rune::Key::Escape));
+            assert!(runtime.find("pr-presets-panel").is_none(), "{size:?}");
 
             // Legacy JSON without the new fields defaults safely.
             let legacy = state::parse_pr_filter_presets(r#"[{"name":"Legacy"}]"#);
@@ -50451,62 +50040,85 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         }
     }
     #[test]
-    fn pr_saved_view_chip_controls_are_siblings_and_rename_clears_inline_error_on_edit() {
+    fn pr_saved_views_panel_controls_are_siblings_and_scene_fits_both_themes() {
         let mut runtime = render_sized(fixtures::pull_requests_saved_views, (1360.0, 860.0));
-        assert!(runtime.find("pr-saved-view-chip-0").is_some());
-        let apply = element_info(&runtime, "pr-saved-view-0");
-        let more = element_info(&runtime, "pr-saved-view-more-0");
+        click(&mut runtime, "pr-preset-trigger");
+        let apply = element_info(&runtime, "pr-preset-0");
         assert_eq!(apply.role, "button");
-        assert_eq!(more.role, "button");
-        assert!(apply.focusable && more.focusable);
+        assert!(apply.focusable);
         assert!(
             apply
                 .label
                 .as_deref()
-                .is_some_and(|l| l.starts_with("Apply saved view"))
+                .is_some_and(|label| label.starts_with("Apply saved view")),
+            "the row body stays a plain apply button"
         );
-        assert!(
-            more.label
-                .as_deref()
-                .is_some_and(|l| l.starts_with("Manage saved view"))
-        );
-        // Clicking the sibling manage control never applies the chip.
-        click(&mut runtime, "pr-saved-view-more-1");
-        assert!(runtime.state.pr_view == state::PrView::Open);
-        assert!(runtime.state.pr_authors.is_empty());
+        for key in [
+            "pr-preset-rename-0",
+            "pr-preset-update-0",
+            "pr-preset-move-down-0",
+            "pr-preset-delete-0",
+        ] {
+            let info = element_info(&runtime, key);
+            assert_eq!(info.role, "button", "{key}");
+            assert!(info.focusable, "{key} is keyboard focusable");
+        }
+        let view_before = runtime.state.pr_view;
+        let authors_before = runtime.state.pr_authors.clone();
+        click(&mut runtime, "pr-preset-rename-0");
+        assert!(runtime.find("pr-presets-panel").is_some());
+        assert!(runtime.find("pr-preset-rename-input").is_some());
+        assert_eq!(runtime.state.pr_view, view_before);
+        assert_eq!(runtime.state.pr_authors, authors_before);
         press(&mut runtime, plain_key(rune::Key::Escape));
 
-        // Open rename on chip 0, force a duplicate error, then type to clear it inline.
-        click(&mut runtime, "pr-saved-view-more-0");
-        click(&mut runtime, "pr-saved-view-menu-rename");
-        let duplicate = runtime.state.pr_presets[1].name.clone();
-        runtime.update(|s, _| {
-            s.pr_preset_rename.as_mut().expect("rename open").name =
-                rune::TextEdit::new(duplicate.clone());
-        });
-        runtime.frame(1.0 / 60.0);
-        click(&mut runtime, "pr-preset-rename-save");
-        assert_eq!(
-            element_text(&runtime, "pr-preset-rename-error").as_deref(),
-            Some("A saved view with that name already exists.")
-        );
-        assert!(disabled(&runtime, "pr-preset-rename-save"));
-        runtime.update(|_, tx| tx.focus("pr-preset-rename-input", false));
-        runtime.frame(1.0 / 60.0);
-        press(&mut runtime, plain_key(rune::Key::Backspace));
-        assert!(
-            runtime
-                .state
-                .pr_preset_rename
-                .as_ref()
-                .is_some_and(|rename| rename.error.is_none()),
-            "editing the name clears the inline duplicate error"
-        );
-        assert!(runtime.find("pr-preset-rename-error").is_none());
-        assert!(!disabled(&runtime, "pr-preset-rename-save"));
-        press(&mut runtime, plain_key(rune::Key::Escape));
-        assert!(runtime.state.pr_preset_rename.is_none());
-        assert_eq!(runtime.presented_focus_key(), Some("pr-saved-view-more-0"));
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut runtime = render_sized(fixtures::pull_requests_saved_views_panel, size);
+                runtime.update(|s, _| s.theme = theme);
+                runtime.frame(1.0 / 60.0);
+                assert_eq!(runtime.state.theme, theme, "{theme:?} {size:?}");
+                assert!(
+                    runtime.find("pr-presets-panel").is_some(),
+                    "{theme:?} {size:?}"
+                );
+                let shell = keyed_rect(&runtime, "shell");
+                let panel = keyed_rect(&runtime, "pr-presets-panel");
+                assert!(
+                    panel[0] >= shell[0] - 0.5 && panel[0] + panel[2] <= shell[0] + shell[2] + 0.5,
+                    "{theme:?} {size:?} panel stays horizontally inside the shell: {panel:?}"
+                );
+                assert!(
+                    panel[1] >= 0.0 && panel[1] + panel[3] <= size.1 + 0.5,
+                    "{theme:?} {size:?} panel stays inside the window: {panel:?}"
+                );
+                for key in [
+                    "pr-preset-name",
+                    "pr-preset-save",
+                    "pr-preset-rename-0",
+                    "pr-preset-update-0",
+                    "pr-preset-move-up-0",
+                    "pr-preset-move-down-0",
+                    "pr-preset-delete-0",
+                    "pr-preset-rename-input",
+                    "pr-preset-rename-save",
+                    "pr-preset-rename-cancel",
+                ] {
+                    let rect = keyed_rect(&runtime, key);
+                    assert!(
+                        rect[0] >= panel[0] - 0.5
+                            && rect[0] + rect[2] <= panel[0] + panel[2] + 0.5
+                            && rect[1] >= panel[1] - 0.5
+                            && rect[1] + rect[3] <= panel[1] + panel[3] + 0.5,
+                        "{theme:?} {size:?} {key} stays inside the panel: {rect:?} vs {panel:?}"
+                    );
+                }
+                assert!(
+                    runtime.state.shared.drain().is_empty(),
+                    "{theme:?} {size:?} rendering the panel starts no worker work"
+                );
+            }
+        }
     }
     #[test]
     fn pr_inbox_empty_state_has_one_clear_action_and_no_load_more_footer() {

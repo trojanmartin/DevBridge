@@ -1,12 +1,13 @@
-//! The Attention center: a read-only digest of loaded items that need a user's eyes.
+//! The Attention center: a read-only digest of loaded items that need the signed-in user's eyes.
 //!
-//! Everything here is derived from in-memory state that is already loaded: unread pull requests,
-//! failed checks for open pull requests, failing pipeline runs and pending approvals on a loaded
-//! run detail. It never starts network work, reads credentials or mutates the cache.
+//! Everything here is derived from in-memory state that is already loaded: unread pull requests
+//! and failed checks for PRs the user authored or follows, failing pipeline runs they requested,
+//! and pending approvals assigned to them (or on their run when no approver is set). Unknown
+//! users see no items. It never starts network work, reads credentials or mutates the cache.
 
 use std::collections::HashSet;
 
-use crate::model::{PipelineApproval, PipelineRun, Policy, PullRequest, RunDetail};
+use crate::model::{Me, PipelineApproval, PipelineRun, Policy, PullRequest, RunDetail};
 use crate::state::{PrActivityKind, RunDetailTab, Screen, State};
 
 /// The four actionable groups the Attention popover presents, in urgency order.
@@ -84,6 +85,9 @@ pub struct AttentionDigest {
     /// Non-empty groups in urgency order.
     pub groups: Vec<AttentionGroup>,
     pub total: usize,
+    /// Whether a signed-in user is known. When false the digest is empty because ownership cannot
+    /// be determined, not because the user has nothing to do.
+    pub user_known: bool,
 }
 
 impl AttentionDigest {
@@ -100,11 +104,14 @@ impl AttentionDigest {
 /// Build the Attention digest without touching the network or SQLite. Groups are assembled in
 /// fixed urgency order without an intermediate map, so one render shares one compact digest.
 pub fn digest(s: &State) -> AttentionDigest {
+    let Some(me) = s.env.user.as_ref().filter(|me| me.is_known()) else {
+        return AttentionDigest::default();
+    };
     let collected = [
-        (AttentionKind::FailedCheck, failed_checks(s)),
-        (AttentionKind::FailingRun, failing_runs(s)),
-        (AttentionKind::PendingApproval, pending_approvals(s)),
-        (AttentionKind::UnreadPr, unread_prs(s)),
+        (AttentionKind::FailedCheck, failed_checks(s, me)),
+        (AttentionKind::FailingRun, failing_runs(s, me)),
+        (AttentionKind::PendingApproval, pending_approvals(s, me)),
+        (AttentionKind::UnreadPr, unread_prs(s, me)),
     ];
     let mut groups = Vec::with_capacity(collected.len());
     let mut total = 0;
@@ -115,12 +122,17 @@ pub fn digest(s: &State) -> AttentionDigest {
         total += items.len();
         groups.push(AttentionGroup { kind, items });
     }
-    AttentionDigest { groups, total }
+    AttentionDigest {
+        groups,
+        total,
+        user_known: true,
+    }
 }
 
-fn unread_prs(s: &State) -> Vec<AttentionItem> {
+fn unread_prs(s: &State, _me: &Me) -> Vec<AttentionItem> {
     s.unread_pr_activities()
         .into_iter()
+        .filter(|(pr, _)| s.pr_is_mine_or_followed(pr))
         .map(|(pr, kind)| attention_pr_item(pr, kind))
         .collect()
 }
@@ -165,9 +177,12 @@ fn open_prs(s: &State) -> Vec<PullRequest> {
     rows
 }
 
-fn failed_checks(s: &State) -> Vec<AttentionItem> {
+fn failed_checks(s: &State, _me: &Me) -> Vec<AttentionItem> {
     let mut items = Vec::new();
-    for pr in open_prs(s) {
+    for pr in open_prs(s)
+        .into_iter()
+        .filter(|pr| s.pr_is_mine_or_followed(pr))
+    {
         let policies = loaded_policies(s, &pr);
         for policy in policies {
             if policy.failed() && (policy.is_build() || policy.blocking) {
@@ -241,12 +256,12 @@ fn slug(value: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-fn failing_runs(s: &State) -> Vec<AttentionItem> {
+fn failing_runs(s: &State, me: &Me) -> Vec<AttentionItem> {
     let mut seen = HashSet::new();
     let mut runs: Vec<&PipelineRun> = s
         .all_runs()
         .into_iter()
-        .filter(|run| run.failed())
+        .filter(|run| run.failed() && run.requested_by_me(Some(me)))
         .collect();
     runs.sort_by(|a, b| {
         b.queue_time
@@ -282,19 +297,9 @@ fn failing_runs(s: &State) -> Vec<AttentionItem> {
     items
 }
 
-fn pending_approvals(s: &State) -> Vec<AttentionItem> {
+fn pending_approvals(s: &State, me: &Me) -> Vec<AttentionItem> {
     let mut details: Vec<&RunDetail> = Vec::new();
     if let Some(detail) = s.run_view.as_ref().and_then(|view| view.detail.as_ref()) {
-        details.push(detail);
-    }
-    if let Some(detail) = s
-        .pipeline_preview
-        .as_ref()
-        .and_then(|preview| preview.detail.as_ref())
-        && !details
-            .iter()
-            .any(|existing| existing.run.key() == detail.run.key())
-    {
         details.push(detail);
     }
     let mut seen = HashSet::new();
@@ -303,7 +308,10 @@ fn pending_approvals(s: &State) -> Vec<AttentionItem> {
         if !s.repo_allowed(&detail.run.org_url, &detail.run.project, &detail.run.repo) {
             continue;
         }
-        for approval in detail.pending_approvals() {
+        for approval in detail
+            .pending_approvals()
+            .filter(|approval| approval.concerns_me(&detail.run, Some(me)))
+        {
             let dedupe = format!("{}|{}", detail.run.key(), approval.id);
             if !seen.insert(dedupe.clone()) {
                 continue;
@@ -407,5 +415,148 @@ mod tests {
         assert_eq!(digest.total, 0);
         assert!(digest.groups.is_empty());
         assert!(!digest.has_failures());
+        assert!(!digest.user_known);
+    }
+
+    fn item_ids(digest: &AttentionDigest, kind: AttentionKind) -> Vec<i64> {
+        digest
+            .groups
+            .iter()
+            .filter(|group| group.kind == kind)
+            .flat_map(|group| &group.items)
+            .map(|item| match &item.target {
+                AttentionTarget::PullRequest(pr) => pr.id,
+                AttentionTarget::Run { run, .. } => run.id,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn digest_includes_authored_and_followed_prs_and_removes_unfollowed() {
+        let mut state = State::init();
+        crate::fixtures::attention(&mut state);
+        let me = state.env.user.clone().expect("fixture user");
+        let followed = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 31915)
+            .cloned()
+            .expect("followed PR");
+        assert!(!followed.is_mine(Some(&me)));
+        assert!(state.is_pr_followed(&followed));
+
+        let before = digest(&state);
+        assert_eq!(before.total, 7);
+        assert_eq!(
+            item_ids(&before, AttentionKind::FailedCheck),
+            vec![31915, 31931],
+            "followed and authored PR checks are included"
+        );
+        let mut unread = item_ids(&before, AttentionKind::UnreadPr);
+        unread.sort();
+        assert_eq!(unread, vec![31893, 31915, 31931]);
+        assert!(item_ids(&before, AttentionKind::FailingRun).contains(&3121));
+        assert!(
+            !item_ids(&before, AttentionKind::FailedCheck).contains(&812),
+            "unfollowed other-user PR is excluded"
+        );
+
+        state.toggle_pr_follow(&followed);
+        assert!(!state.is_pr_followed(&followed));
+        let after = digest(&state);
+        assert_eq!(after.total, 5);
+        assert!(!item_ids(&after, AttentionKind::FailedCheck).contains(&31915));
+        assert!(!item_ids(&after, AttentionKind::UnreadPr).contains(&31915));
+        assert!(item_ids(&after, AttentionKind::FailedCheck).contains(&31931));
+        assert!(item_ids(&after, AttentionKind::UnreadPr).contains(&31893));
+        assert!(item_ids(&after, AttentionKind::UnreadPr).contains(&31931));
+    }
+
+    #[test]
+    fn digest_is_empty_when_user_is_unknown_even_with_loaded_items() {
+        let mut state = State::init();
+        crate::fixtures::attention(&mut state);
+        assert_eq!(digest(&state).total, 7);
+
+        state.env.user = None;
+        let unknown = digest(&state);
+        assert!(!unknown.user_known);
+        assert!(unknown.is_empty());
+        assert_eq!(unknown.total, 0);
+        assert!(unknown.groups.is_empty());
+
+        state.env.user = Some(Me::default());
+        let empty_identity = digest(&state);
+        assert!(!empty_identity.user_known);
+        assert!(empty_identity.is_empty());
+    }
+
+    #[test]
+    fn pending_approval_prefers_assigned_approver_then_run_requester() {
+        let mut state = State::init();
+        crate::fixtures::attention(&mut state);
+        {
+            let detail = state
+                .run_view
+                .as_mut()
+                .and_then(|preview| preview.detail.as_mut())
+                .expect("fixture detail");
+            detail.approvals.clear();
+            detail.run.requested_by = "Kenji Sato".into();
+            detail.approvals.push(PipelineApproval {
+                id: "unassigned".into(),
+                status: "pending".into(),
+                ..PipelineApproval::default()
+            });
+        }
+        let pending_ids =
+            |digest: &AttentionDigest| item_ids(digest, AttentionKind::PendingApproval);
+        assert!(pending_ids(&digest(&state)).is_empty());
+
+        // No assigned approver: the run requester decides, matching unique names case-insensitively.
+        state
+            .run_view
+            .as_mut()
+            .and_then(|preview| preview.detail.as_mut())
+            .unwrap()
+            .run
+            .requested_by = " ALEX@CONTOSO.COM ".into();
+        assert_eq!(pending_ids(&digest(&state)), vec![3120]);
+
+        // An explicit approver other than the signed-in user excludes it even on their own run.
+        {
+            let approval = &mut state
+                .run_view
+                .as_mut()
+                .and_then(|preview| preview.detail.as_mut())
+                .unwrap()
+                .approvals[0];
+            approval.steps = vec![crate::model::ApprovalStep {
+                assigned_approver: crate::model::ApprovalIdentity {
+                    id: "id-sam".into(),
+                    display_name: "Sam Okafor".into(),
+                    unique_name: "sam.okafor@contoso.com".into(),
+                },
+                status: "pending".into(),
+                ..crate::model::ApprovalStep::default()
+            }];
+        }
+        assert!(pending_ids(&digest(&state)).is_empty());
+
+        // Assigned by display name matches the signed-in user case-insensitively.
+        state
+            .run_view
+            .as_mut()
+            .and_then(|preview| preview.detail.as_mut())
+            .unwrap()
+            .approvals[0]
+            .steps[0]
+            .assigned_approver = crate::model::ApprovalIdentity {
+            id: "id-other".into(),
+            display_name: " alex morgan ".into(),
+            unique_name: String::new(),
+        };
+        assert_eq!(pending_ids(&digest(&state)), vec![3120]);
     }
 }

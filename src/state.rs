@@ -41,6 +41,7 @@ use crate::explorer::{
     RepoBranchesTab, RepoCodeSearchFailure, RepoCodeSearchMode, RepoCodeSearchPage,
     RepoCodeSearchState, RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState,
     RepoRef, RepoRefKind, RepoSearchTarget, RepoTreePage, VisibleTree, normalize_item_path,
+    order_branches_protected_first,
 };
 use crate::find::{FindHits, FindState};
 use crate::jira::{
@@ -1261,9 +1262,7 @@ struct Location {
     selected_pipeline: Option<String>,
     /// Whether the explicit pipeline definition replaced the overview.
     pipeline_detail_open: bool,
-    /// Whether the compact run inspector surface is showing.
-    pipeline_inspector_open: bool,
-    /// The selected or previewed run in the overview/definition/inspector.
+    /// The selected run in the overview/definition.
     selected_pipeline_run: Option<String>,
     /// The full run detail identity when the run detail surface is open.
     run_key: Option<String>,
@@ -2964,31 +2963,12 @@ impl BranchState {
     /// the policy-scope read has not succeeded, protection is unknown and the existing order is
     /// kept untouched.
     pub fn ordered_branches(&self, default_branch: &str) -> Vec<String> {
-        if !self.protection_loaded {
-            return self.branches.clone();
-        }
-        let default_branch = default_branch.trim();
-        let mut protected = Vec::new();
-        let mut rest = Vec::new();
-        for branch in &self.branches {
-            if self.protected.contains(branch.trim()) {
-                protected.push(branch.clone());
-            } else {
-                rest.push(branch.clone());
-            }
-        }
-        protected.sort_by_key(|branch| branch.to_ascii_lowercase());
-        rest.sort_by_key(|branch| branch.to_ascii_lowercase());
-        if !default_branch.is_empty()
-            && let Some(index) = protected
-                .iter()
-                .position(|branch| branch.trim() == default_branch)
-        {
-            let default = protected.remove(index);
-            protected.insert(0, default);
-        }
-        protected.extend(rest);
-        protected
+        order_branches_protected_first(
+            &self.branches,
+            &self.protected,
+            self.protection_loaded,
+            default_branch,
+        )
     }
 }
 
@@ -5584,23 +5564,6 @@ impl RunView {
     }
 }
 
-/// The wide overview inspector's lazily loaded run summary. Kept apart from `run_view` so
-/// keyboard focus through the run list never opens the full detail surface.
-#[derive(Clone, Debug, Default)]
-pub struct RunPreview {
-    pub key: String,
-    pub detail: Option<RunDetail>,
-    pub log: Option<RunLog>,
-    pub loading: bool,
-    pub error: Option<String>,
-    pub request: u64,
-    /// A detail or failed-task log read still needs to be started by `poll`.
-    pub need_detail: bool,
-    pub need_log: bool,
-    pub detail_requested: bool,
-    pub log_requested: bool,
-}
-
 /// The explicit approve/reject confirmation for one pipeline approval. The modal owns the
 /// optional comment and the busy/error state so nothing is written until confirm.
 #[derive(Clone, Debug)]
@@ -5813,18 +5776,6 @@ pub enum Msg {
         decision: ApprovalDecision,
         request: u64,
         result: Result<(), String>,
-    },
-    RunPreviewDetail {
-        key: String,
-        request: u64,
-        result: Result<RunDetail, String>,
-    },
-    RunPreviewLog {
-        key: String,
-        request: u64,
-        record: String,
-        cache_key: String,
-        result: Result<Vec<String>, String>,
     },
     Policies {
         key: String,
@@ -6465,8 +6416,6 @@ pub struct State {
     pub pr_presets_open: bool,
     /// Draft name for the next saved view. Transient.
     pub pr_preset_name: TextEdit,
-    /// The saved-view chip menu currently open, by index. Transient.
-    pub pr_preset_menu: Option<usize>,
     /// The inline saved-view rename editor, when open. Transient.
     pub pr_preset_rename: Option<PrPresetRename>,
     /// The row the list cursor is on. It highlights and receives focus; `selected_pr` is the PR
@@ -6616,8 +6565,7 @@ pub struct State {
     pub(crate) sidebar_project_sort: SortableState,
     pub(crate) sidebar_repo_sort: HashMap<String, SortableState>,
     pub selected_pipeline: Option<String>,
-    /// The run row selected in the Pipelines run list. The definition pane highlights it when it
-    /// is among the five most recent runs; opening the run detail is a separate explicit action.
+    /// The run row selected in the Pipelines run list, kept when returning from run detail.
     pub selected_pipeline_run: Option<String>,
     /// Local name filter for the Pipelines overview, separate from the page-wide search.
     pub pipeline_filter: TextEdit,
@@ -6636,15 +6584,8 @@ pub struct State {
     /// Include Azure DevOps system (`system.*`) parameters in run parameter lists. Hidden by
     /// default; the explicit toggle persists this preference.
     pub show_system_run_parameters: bool,
-    /// Explicit pipeline definition surface opened from the tree leaf, inspector or a favourite.
+    /// Explicit pipeline definition surface opened from the tree leaf or a favourite.
     pub pipeline_detail_open: bool,
-    /// Compact layout's run inspector surface, opened by activating a run row. Clicking a run
-    /// previews it here; the full run detail only opens from an explicit Open run action.
-    pub pipeline_inspector_open: bool,
-    /// Transient disclosures in the run inspector. Run details starts closed, Parameters starts
-    /// expanded, and both reset when the inspected run changes.
-    pub pipeline_inspector_details_open: bool,
-    pub pipeline_inspector_parameters_open: bool,
     /// Transient Pipelines filter popover, tree overflow menu and run-row action menu.
     pub pipeline_filters_open: bool,
     pub pipeline_tree_menu: bool,
@@ -6653,9 +6594,6 @@ pub struct State {
     pub pipeline_detail_menu: Option<Pipeline>,
     /// Compact layout's collapsible Pipelines tree drawer.
     pub pipeline_compact_tree_open: bool,
-    /// Wide overview inspector preview, populated from focus/selection and poll reads only.
-    pub pipeline_preview: Option<RunPreview>,
-    pipeline_preview_seq: u64,
     /// Run detail Timeline / Evidence switch; user tab choices survive later polls.
     pub run_detail_tab: RunDetailTab,
     run_log_scroll_pending: bool,
@@ -7662,7 +7600,6 @@ impl State {
             pr_presets,
             pr_presets_open: false,
             pr_preset_name: TextEdit::default(),
-            pr_preset_menu: None,
             pr_preset_rename: None,
             pr_cursor: None,
             pr_row_menu: None,
@@ -7755,16 +7692,11 @@ impl State {
             pipeline_problems_only,
             show_system_run_parameters,
             pipeline_detail_open: false,
-            pipeline_inspector_open: false,
-            pipeline_inspector_details_open: false,
-            pipeline_inspector_parameters_open: true,
             pipeline_filters_open: false,
             pipeline_tree_menu: false,
             pipeline_run_menu: None,
             pipeline_detail_menu: None,
             pipeline_compact_tree_open: false,
-            pipeline_preview: None,
-            pipeline_preview_seq: 0,
             run_detail_tab: RunDetailTab::Timeline,
             run_log_scroll_pending: false,
             run_log_follow_scroll_pending: false,
@@ -8182,7 +8114,6 @@ impl State {
                 None
             },
             pipeline_detail_open: on_pipelines && self.pipeline_detail_open,
-            pipeline_inspector_open: on_pipelines && self.pipeline_inspector_open,
             selected_pipeline_run: if on_pipelines {
                 self.selected_pipeline_run.clone()
             } else {
@@ -8503,12 +8434,6 @@ impl State {
                     .filter(|view| view.key == key)
                     .and_then(|view| view.detail.as_ref().map(|detail| detail.run.clone()))
             })
-            .or_else(|| {
-                self.pipeline_preview
-                    .as_ref()
-                    .filter(|preview| preview.key == key)
-                    .and_then(|preview| preview.detail.as_ref().map(|detail| detail.run.clone()))
-            })
     }
 
     /// Reopen the run detail view for a history entry without recording another entry.
@@ -8646,7 +8571,6 @@ impl State {
         self.sidebar_rail_repos = false;
         self.attention_open = false;
         self.pr_presets_open = false;
-        self.pr_preset_menu = None;
         self.pr_preset_rename = None;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
@@ -8659,7 +8583,6 @@ impl State {
         self.pipeline_queue_busy = false;
         self.confirm_run_approval = None;
         self.reset_jira_interaction();
-        self.reset_pipeline_inspector_disclosures();
         self.run_log_scroll_pending = false;
         self.run_log_follow_scroll_pending = false;
         self.run_failure_jump_pending = None;
@@ -8668,7 +8591,6 @@ impl State {
         self.selected_pipeline = selected_pipeline;
         self.pipeline_detail_open =
             location.pipeline_detail_open && self.selected_pipeline.is_some();
-        self.pipeline_inspector_open = location.pipeline_inspector_open;
         self.selected_pipeline_run = if location.screen == Screen::Pipelines {
             location.selected_pipeline_run.clone()
         } else {
@@ -8676,30 +8598,18 @@ impl State {
         };
         self.run_view = None;
         self.next_run_refresh = None;
-        self.pipeline_preview = None;
-        self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
         if let Some(key) = run_key.as_deref() {
             self.selected_pipeline_run = Some(key.to_string());
             self.restore_run_detail(key, saved_run_tab);
-        } else if let Some(key) = self.selected_pipeline_run.clone() {
-            if let Some(run) = self.run_by_key(&key) {
-                self.preview_pipeline_run(&run);
-            } else {
-                self.selected_pipeline_run = None;
-            }
-            // Restore the destination flags after the preview helper adjusts its surface.
-            self.pipeline_detail_open =
-                location.pipeline_detail_open && self.selected_pipeline.is_some();
-            self.pipeline_inspector_open =
-                location.pipeline_inspector_open && self.selected_pipeline_run.is_some();
-        } else {
-            self.pipeline_detail_open =
-                location.pipeline_detail_open && self.selected_pipeline.is_some();
-            self.pipeline_inspector_open = false;
+        } else if self
+            .selected_pipeline_run
+            .as_deref()
+            .is_some_and(|key| self.run_by_key(key).is_none())
+        {
+            self.selected_pipeline_run = None;
         }
         if location.screen != Screen::Pipelines {
             self.pipeline_detail_open = false;
-            self.pipeline_inspector_open = false;
             self.selected_pipeline_run = None;
         }
 
@@ -8789,6 +8699,12 @@ impl State {
                 RepoMode::Files => self.show_repo_files(),
                 RepoMode::PullRequests => self.show_repo_pull_requests(),
             }
+        }
+        if self.screen == Screen::Repositories
+            && self.selected_repo.is_some()
+            && self.repo_mode == RepoMode::PullRequests
+        {
+            self.ensure_repo_pr_pages();
         }
         self.request_current_context_focus();
     }
@@ -8970,8 +8886,9 @@ impl State {
     /// Deliver newly detected events. The tracker has already remembered every event key, so
     /// disabling notifications or skipping while focused never replays old events later.
     fn deliver_notifications(&mut self, events: Vec<AppNotification>) {
+        let signed_in = self.env.user.as_ref().is_some_and(Me::is_known);
         for event in events {
-            if !self.desktop_notifications {
+            if !signed_in || !self.desktop_notifications {
                 continue;
             }
             notifications::post(&event);
@@ -8993,6 +8910,9 @@ impl State {
     /// project, unresolved group reviewers get their future review keys remembered silently so
     /// resolving members on startup cannot replay pre-existing review requests.
     fn observe_snapshot_review_requests(&mut self, snapshot: &Snapshot) {
+        if !self.env.user.as_ref().is_some_and(Me::is_known) {
+            return;
+        }
         let snapshot_key = Snapshot::key(&snapshot.org_url, &snapshot.project);
         let source = format!("review:{snapshot_key}");
         let initial = !self.notification_tracker.is_primed(&source);
@@ -9025,6 +8945,9 @@ impl State {
     }
 
     fn observe_review_requests_for_snapshots(&mut self) {
+        if !self.env.user.as_ref().is_some_and(Me::is_known) {
+            return;
+        }
         let snapshots: Vec<(String, Vec<PullRequest>)> = self
             .snapshots
             .iter()
@@ -9053,24 +8976,31 @@ impl State {
         runs: &[PipelineRun],
     ) {
         let snapshot_key = Snapshot::key(org_url, project);
-        let events = self
-            .notification_tracker
-            .observe_runs(&format!("runs:{snapshot_key}"), runs);
+        let me = self.env.user.clone();
+        let events = self.notification_tracker.observe_runs(
+            &format!("runs:{snapshot_key}"),
+            runs,
+            me.as_ref(),
+        );
         self.deliver_notifications(events);
     }
 
     fn observe_run_detail_notifications(&mut self, detail: &RunDetail) {
+        let me = self.env.user.clone();
         let events = self.notification_tracker.observe_runs(
             &format!(
                 "runs:{}",
                 Snapshot::key(&detail.run.org_url, &detail.run.project)
             ),
             std::slice::from_ref(&detail.run),
+            me.as_ref(),
         );
         self.deliver_notifications(events);
-        let events = self
-            .notification_tracker
-            .observe_approvals(&detail.run, &detail.approvals);
+        let events = self.notification_tracker.observe_approvals(
+            &detail.run,
+            &detail.approvals,
+            me.as_ref(),
+        );
         self.deliver_notifications(events);
     }
 
@@ -9078,7 +9008,11 @@ impl State {
         let Some(pr) = self.pr_by_key(key) else {
             return;
         };
-        let events = self.notification_tracker.observe_checks(&pr, policies);
+        let me = self.env.user.clone();
+        let followed = self.is_pr_followed(&pr);
+        let events = self
+            .notification_tracker
+            .observe_checks(&pr, policies, me.as_ref(), followed);
         self.deliver_notifications(events);
     }
 
@@ -9089,12 +9023,12 @@ impl State {
         let source = format!("comments:{key}");
         let initial = !self.notification_tracker.is_primed(&source);
         self.notification_tracker.prime_source(&source);
-        let me = self.env.user.clone();
+        let me = self.env.user.clone().filter(Me::is_known);
         let me_unique = me
             .as_ref()
             .map(|user| user.unique_name.trim())
             .filter(|name| !name.is_empty());
-        let relevant = self.followed_prs.contains(key) || pr.is_mine(me.as_ref());
+        let relevant = self.pr_is_mine_or_followed(&pr);
         let mut events = Vec::new();
         for thread in threads {
             for comment in &thread.comments {
@@ -9781,7 +9715,6 @@ impl State {
         self.shortcuts_open = false;
         self.attention_open = false;
         self.pr_row_menu = None;
-        self.pr_preset_menu = None;
         self.pr_preset_rename = None;
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
@@ -10412,21 +10345,6 @@ impl State {
         let _ = self.db.set_pref(PIPELINE_ONLY_PROBLEMS_PREF, "0");
     }
 
-    /// Toggle the inspector's collapsed Run details facts.
-    pub fn toggle_pipeline_inspector_details(&mut self) {
-        self.pipeline_inspector_details_open = !self.pipeline_inspector_details_open;
-    }
-
-    /// Toggle the inspector's parameter list, which starts expanded for each run.
-    pub fn toggle_pipeline_inspector_parameters(&mut self) {
-        self.pipeline_inspector_parameters_open = !self.pipeline_inspector_parameters_open;
-    }
-
-    fn reset_pipeline_inspector_disclosures(&mut self) {
-        self.pipeline_inspector_details_open = false;
-        self.pipeline_inspector_parameters_open = true;
-    }
-
     /// Include or hide Azure DevOps `system.*` run parameters. Local display preference only;
     /// it never fetches or mutates anything in Azure DevOps.
     pub fn toggle_system_run_parameters(&mut self) {
@@ -10450,13 +10368,9 @@ impl State {
         self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = false;
-        self.pipeline_inspector_open = false;
-        self.reset_pipeline_inspector_disclosures();
         self.pipeline_run_menu = None;
         self.pipeline_detail_menu = None;
         self.pipeline_tree_menu = false;
-        self.pipeline_preview = None;
-        self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
         self.run_failed_scroll_pending = None;
         self.run_log_scroll_pending = false;
         self.run_log_follow_scroll_pending = false;
@@ -10534,18 +10448,13 @@ impl State {
         });
     }
 
-    /// Escape from the definition returns to the overview; Escape again clears the selected
-    /// preview run so the inspector shows its quiet empty state. This only dismisses a transient
-    /// preview selection, so it is not recorded as a history location.
+    /// Escape from the definition or a selected run returns to the overview; this only dismisses
+    /// the selection, so it is not recorded as a history location.
     pub fn clear_pipeline_selection(&mut self) {
         self.selected_pipeline = None;
         self.selected_pipeline_run = None;
         self.run_view = None;
         self.pipeline_detail_open = false;
-        self.pipeline_inspector_open = false;
-        self.reset_pipeline_inspector_disclosures();
-        self.pipeline_preview = None;
-        self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
         self.pipeline_run_menu = None;
         self.pipeline_detail_menu = None;
         self.pipeline_filters_open = false;
@@ -11553,27 +11462,39 @@ impl State {
         }
     }
 
-    /// Show a repository filter and lazily start the history pages it needs. Explicit filter
-    /// actions call this; render paths never do. Open pages stay lazy until the queue scrolls
-    /// near its bottom, so entering the queue keeps the cached first page without a network
-    /// request.
+    /// Show a repository filter and start the first page of every stream it needs. Explicit
+    /// filter actions call this; render paths never do. Further pages stay lazy until the queue
+    /// scrolls near its bottom or keyboard navigation reaches the end.
     pub fn set_repo_pr_filter(&mut self, filter: RepoPrFilter) {
         self.repo_pr_filter = filter;
         self.repo_pr_scroll.disarm();
-        self.ensure_repo_pr_history();
+        self.ensure_repo_pr_pages();
     }
 
-    /// Start the first page for each closed-state history the active filter shows, but only when
-    /// that state has not been loaded, is not loading and has no retryable error.
-    pub fn ensure_repo_pr_history(&mut self) {
-        for status in self.repo_pr_filter.history_statuses() {
-            let should_load = self.repo_pr_history.track(*status).is_some_and(|track| {
-                !track.loaded && !track.loading && track.error.is_none() && !track.exhausted
-            });
+    /// Start the first page for each visible stream the active filter shows (open plus any closed
+    /// history), but only when it has not loaded, is not loading, has no retryable error and is
+    /// not exhausted. Entry, navigation and poll actions call this; render never does.
+    pub fn ensure_repo_pr_pages(&mut self) -> bool {
+        let Some(repo) = self.selected_repo_ref().cloned() else {
+            return false;
+        };
+        let scope = repo.key();
+        let mut statuses = Vec::new();
+        if self.repo_pr_filter.includes(RepoPrStatus::Open) {
+            statuses.push(RepoPrStatus::Open);
+        }
+        statuses.extend_from_slice(self.repo_pr_filter.history_statuses());
+        let mut started = false;
+        for status in statuses {
+            let should_load = self.repo_pr_history.scope != scope
+                || self.repo_pr_history.track(status).is_some_and(|track| {
+                    !track.loaded && !track.loading && track.error.is_none() && !track.exhausted
+                });
             if should_load {
-                self.load_repo_pr_history_page(*status);
+                started |= self.load_repo_pr_history_page(status);
             }
         }
+        started
     }
 
     /// Scroll event callback for the repository PR queue. Loads the next page for every visible
@@ -11702,15 +11623,15 @@ impl State {
         }
     }
 
-    fn load_repo_pr_history_page(&mut self, status: RepoPrStatus) {
+    fn load_repo_pr_history_page(&mut self, status: RepoPrStatus) -> bool {
         if !self.repo_pr_filter.includes(status) {
-            return;
+            return false;
         }
         let Some(repo) = self.selected_repo_ref().cloned() else {
-            return;
+            return false;
         };
         if !self.repo_allowed(&repo.org_url, &repo.project, &repo.name) {
-            return;
+            return false;
         }
         let scope = repo.key();
         if self.repo_pr_history.scope != scope {
@@ -11721,7 +11642,7 @@ impl State {
         }
         let track = match self.repo_pr_history.track(status) {
             Some(track) if !track.loading && !track.exhausted => track,
-            _ => return,
+            _ => return false,
         };
         let page = track.page;
         let Some(backend) = self.backend.clone() else {
@@ -11730,7 +11651,7 @@ impl State {
                 .track_mut(status)
                 .expect("repository history track");
             track.error = Some("No Azure DevOps provider is available.".into());
-            return;
+            return true;
         };
         let page_size = if status == RepoPrStatus::Open {
             PR_OPEN_PAGE_SIZE
@@ -11746,7 +11667,7 @@ impl State {
         // Tests and headless fixture runs never reach Azure DevOps. The state stays "loading" so
         // unit tests can drive the reply by hand and scenes can render a deterministic state.
         if cfg!(test) || rune::is_headless() {
-            return;
+            return true;
         }
         let shared = Arc::clone(&self.shared);
         let skip = page as u32 * page_size;
@@ -11779,7 +11700,9 @@ impl State {
         {
             track.loading = false;
             track.error = Some("Could not start the pull-request history worker.".into());
+            return true;
         }
+        spawned.is_ok()
     }
 
     /// Live resize for the repository PR queue; persisted as the pointer or keyboard moves it so
@@ -12295,12 +12218,10 @@ impl State {
             }
             s.selected_pipeline_run = Some(key.clone());
             s.pipeline_detail_open = false;
-            s.pipeline_inspector_open = false;
             s.pipeline_filters_open = false;
             s.pipeline_tree_menu = false;
             s.pipeline_run_menu = None;
             s.pipeline_detail_menu = None;
-            s.reset_pipeline_inspector_disclosures();
             s.run_view = Some(RunView {
                 key: key.clone(),
                 detail: cached,
@@ -12645,6 +12566,15 @@ impl State {
         self.followed_prs.contains(&pr.key())
     }
 
+    /// Whether this pull request belongs to the signed-in user's attention and notifications:
+    /// authored by them or explicitly followed by them. Unknown users have no relevant PRs.
+    pub fn pr_is_mine_or_followed(&self, pr: &PullRequest) -> bool {
+        let Some(me) = self.env.user.as_ref().filter(|me| me.is_known()) else {
+            return false;
+        };
+        pr.is_mine(Some(me)) || self.is_pr_followed(pr)
+    }
+
     /// Flip the app-local follow marker for one pull request and persist it. This is an explicit
     /// user action; it never writes to Azure DevOps.
     pub fn toggle_pr_follow(&mut self, pr: &PullRequest) {
@@ -12697,7 +12627,6 @@ impl State {
     pub fn open_pr_presets(&mut self) {
         self.pr_preset_name = TextEdit::default();
         self.pr_presets_open = true;
-        self.pr_preset_menu = None;
         self.pr_preset_rename = None;
         self.pr_project_filter.close();
         self.pr_repo_filter.close();
@@ -12709,43 +12638,16 @@ impl State {
 
     pub fn close_pr_presets(&mut self) {
         self.pr_presets_open = false;
-    }
-
-    /// Open one saved-view chip's management menu without applying the view. Opening the menu
-    /// closes the Views panel and any other filter popover; nothing is written or fetched.
-    pub fn open_pr_preset_menu(&mut self, index: usize) {
-        if index >= self.pr_presets.len() {
-            return;
-        }
-        self.pr_presets_open = false;
         self.pr_preset_rename = None;
-        self.pr_preset_menu = Some(index);
-        self.pr_project_filter.close();
-        self.pr_repo_filter.close();
-        self.pr_author_filter.close();
-        self.pr_source_branch_filter.close();
-        self.pr_target_branch_filter.close();
-        self.pr_group_filter.close();
     }
 
-    pub fn close_pr_preset_menu(&mut self) {
-        self.pr_preset_menu = None;
-    }
-
-    /// Whether this saved view's chip management menu is open.
-    pub fn pr_preset_menuing(&self, index: usize) -> bool {
-        self.pr_preset_menu == Some(index)
-    }
-
-    /// Open the inline rename editor for one saved view. The chip's current name seeds the field;
-    /// nothing changes until Save/Enter accepts a valid, unique name.
+    /// Open the inline rename editor for one saved view inside the open Views panel. The current
+    /// name seeds the field; nothing changes until Save/Enter accepts a valid, unique name.
     pub fn begin_pr_preset_rename(&mut self, index: usize) {
         let Some(preset) = self.pr_presets.get(index) else {
             return;
         };
         let name = TextEdit::new(preset.name.clone());
-        self.pr_preset_menu = None;
-        self.pr_presets_open = false;
         self.pr_preset_rename = Some(PrPresetRename {
             index,
             name,
@@ -12825,20 +12727,25 @@ impl State {
         let name = self.pr_presets[index].name.clone();
         self.pr_presets[index] = self.current_pr_preset(name);
         self.persist_pr_presets();
-        self.pr_preset_menu = None;
         true
     }
 
     /// Move one saved view one slot earlier/later in the shared pref. Returns the new index when
-    /// the move happened so the caller can return focus to the moved chip's menu button.
+    /// the move happened so the caller can return focus to the moved row's reorder action.
     pub fn move_pr_preset(&mut self, index: usize, delta: isize) -> Option<usize> {
         let target = index.checked_add_signed(delta)?;
         if index >= self.pr_presets.len() || target >= self.pr_presets.len() {
             return None;
         }
         self.pr_presets.swap(index, target);
+        if let Some(rename) = self.pr_preset_rename.as_mut() {
+            if rename.index == index {
+                rename.index = target;
+            } else if rename.index == target {
+                rename.index = index;
+            }
+        }
         self.persist_pr_presets();
-        self.pr_preset_menu = None;
         Some(target)
     }
 
@@ -12930,21 +12837,28 @@ impl State {
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
         self.close_pr_presets();
-        self.pr_preset_menu = None;
-        self.pr_preset_rename = None;
         self.request_focus(FocusTarget::PrList);
     }
 
-    /// Delete one saved view and persist the remaining list.
+    /// Delete one saved view and persist the remaining list. The Views panel stays open so
+    /// several views can be managed together; an open rename follows its row.
     pub fn delete_pr_preset(&mut self, index: usize) {
         if index >= self.pr_presets.len() {
             return;
         }
         self.pr_presets.remove(index);
+        if self
+            .pr_preset_rename
+            .as_ref()
+            .is_some_and(|rename| rename.index == index)
+        {
+            self.pr_preset_rename = None;
+        } else if let Some(rename) = self.pr_preset_rename.as_mut()
+            && rename.index > index
+        {
+            rename.index -= 1;
+        }
         self.persist_pr_presets();
-        self.close_pr_presets();
-        self.pr_preset_menu = None;
-        self.pr_preset_rename = None;
     }
 
     fn persist_pr_presets(&mut self) {
@@ -12963,6 +12877,10 @@ impl State {
             || self.pr_target_branch_filter.search().focused
             || self.pr_group_filter.search().focused
             || self.pr_preset_name.focused
+            || self
+                .pr_preset_rename
+                .as_ref()
+                .is_some_and(|rename| rename.name.focused)
     }
 
     /// Remember which row the keyboard cursor is on. This never opens detail or starts work.
@@ -13464,8 +13382,8 @@ impl State {
                 s.set_screen(Screen::Repositories);
                 s.select_project(link.org.url.clone(), link.project.name.clone());
                 s.select_repo(&repository);
-                s.show_repo_pull_requests();
                 s.set_repo_pr_filter(RepoPrFilter::for_pr(pr));
+                s.show_repo_pull_requests();
                 s.pin_repo_pr_history_row(pr);
             } else {
                 s.set_screen(Screen::PullRequests);
@@ -14380,7 +14298,6 @@ impl State {
         self.pr_action = None;
         self.pr_reviewers_form = None;
         self.pr_review_sheet = None;
-        self.pr_preset_menu = None;
         self.pr_preset_rename = None;
         self.reset_jira_interaction();
         if self.screen == screen {
@@ -14422,8 +14339,6 @@ impl State {
         self.pipeline_run_menu = None;
         self.pipeline_detail_menu = None;
         self.pipeline_detail_open = false;
-        self.pipeline_inspector_open = false;
-        self.reset_pipeline_inspector_disclosures();
         if screen == Screen::Setup {
             self.clear_history();
         }
@@ -14502,7 +14417,6 @@ impl State {
             s.selected_pipeline = None;
             s.selected_pipeline_run = None;
             s.pipeline_detail_open = false;
-            s.pipeline_inspector_open = false;
             s.run_view = None;
             s.selected_pr = None;
             s.pr_detail = None;
@@ -14537,7 +14451,6 @@ impl State {
             s.selected_pipeline = None;
             s.selected_pipeline_run = None;
             s.pipeline_detail_open = false;
-            s.pipeline_inspector_open = false;
             s.run_view = None;
             s.selected_pr = None;
             s.pr_detail = None;
@@ -14598,7 +14511,6 @@ impl State {
             || self.pr_action_menu.is_some()
             || self.pr_copy_link_menu.is_some()
             || self.pr_row_menu.is_some()
-            || self.pr_preset_menu.is_some()
             || self.pr_preset_rename.is_some()
             || self.repo_actions_menu
             || self.repo_refs_menu
@@ -22241,7 +22153,6 @@ impl State {
         self.recent_lazy_prs.clear();
         self.pr_inbox_scroll.reset();
         self.pr_row_menu = None;
-        self.pr_preset_menu = None;
         self.pr_preset_rename = None;
         self.pr_cursor = None;
         self.reset_open_pr_background();
@@ -23920,7 +23831,7 @@ impl State {
                     },
                     RepoMode::PullRequests => {
                         self.reset_repo_pr_history();
-                        self.ensure_repo_pr_history();
+                        self.ensure_repo_pr_pages();
                     }
                 }
             }
@@ -25294,11 +25205,11 @@ impl State {
             s.repo_branch_policy_popover = None;
             s.repo_search_scope_open = false;
             if s.repo_mode == mode {
-                if mode == RepoMode::PullRequests
-                    && s.screen == Screen::Repositories
-                    && s.selected_pr.is_none()
-                {
-                    s.open_first_repo_pr_if_needed();
+                if mode == RepoMode::PullRequests && s.screen == Screen::Repositories {
+                    if s.selected_pr.is_none() {
+                        s.open_first_repo_pr_if_needed();
+                    }
+                    s.ensure_repo_pr_pages();
                 }
                 return;
             }
@@ -25320,6 +25231,7 @@ impl State {
                         .first_repo_pr_in_queue()
                         .filter(|_| s.selected_pr.is_none());
                     s.show_repo_pull_requests();
+                    s.ensure_repo_pr_pages();
                     if let Some(pr) = first {
                         s.open_repo_pr(&pr);
                     } else {
@@ -25436,6 +25348,7 @@ impl State {
             // Browse files mode comes back.
             state.cancel_search();
         }
+        self.ensure_repo_pr_pages();
     }
 
     /// Show the Files workspace and resume whatever sub-view was last active. Browse only resumes
@@ -25520,6 +25433,7 @@ impl State {
             if status != RepoPrStatus::Open {
                 s.pin_repo_pr_history_row(pr);
             }
+            s.ensure_repo_pr_pages();
             s.select_pr(pr);
             s.request_focus(FocusTarget::RepoPrDetail);
         });
@@ -25532,6 +25446,7 @@ impl State {
             return;
         }
         if self.repo_mode == RepoMode::PullRequests && self.selected_pr.is_none() {
+            self.ensure_repo_pr_pages();
             return;
         }
         if self.guard_repo_edit(|s| s.open_repo_pr_queue()) {
@@ -25632,7 +25547,6 @@ impl State {
             s.selected_pipeline = None;
             s.selected_pipeline_run = None;
             s.pipeline_detail_open = false;
-            s.pipeline_inspector_open = false;
             s.run_view = None;
             s.next_run_refresh = None;
             s.clear_open_pr_state();
@@ -27670,6 +27584,11 @@ impl State {
                 state.apply_branch_error(cache.error.unwrap_or_default());
             } else {
                 state.apply_branches(cache.branches);
+                state.apply_protection(
+                    cache.protected,
+                    cache.protection_loaded,
+                    &repo.default_branch,
+                );
             }
             state.loading = cache.loading;
         }
@@ -28361,9 +28280,9 @@ impl State {
     }
 
     /// Root navigation for the Pipelines section: return to the overview from a pipeline
-    /// definition, compact inspector or run detail.
+    /// definition or run detail.
     pub fn show_pipelines_overview(&mut self) {
-        if !self.pipeline_detail_open && !self.pipeline_inspector_open && self.run_view.is_none() {
+        if !self.pipeline_detail_open && self.run_view.is_none() {
             return;
         }
         self.navigation_batch(|s| {
@@ -28372,8 +28291,6 @@ impl State {
                 s.leave_run_detail_untracked();
             }
             s.pipeline_detail_open = false;
-            s.pipeline_inspector_open = false;
-            s.reset_pipeline_inspector_disclosures();
             s.pipeline_filters_open = false;
             s.pipeline_tree_menu = false;
             s.pipeline_run_menu = None;
@@ -28382,8 +28299,7 @@ impl State {
         });
     }
 
-    /// Open the explicit pipeline definition surface (Run, Pin, metadata and recent runs). The
-    /// overview keeps its selected preview run so returning restores the same context.
+    /// Open the explicit pipeline definition surface (Run, Pin, metadata and recent runs).
     pub fn select_pipeline(&mut self, pipeline: &Pipeline) {
         self.navigation_batch(|s| {
             s.begin_navigation();
@@ -28391,8 +28307,6 @@ impl State {
             s.run_view = None;
             s.next_run_refresh = None;
             s.pipeline_detail_open = true;
-            s.pipeline_inspector_open = false;
-            s.reset_pipeline_inspector_disclosures();
             s.pipeline_filters_open = false;
             s.pipeline_tree_menu = false;
             s.pipeline_run_menu = None;
@@ -28406,51 +28320,6 @@ impl State {
             );
             s.request_focus(FocusTarget::PipelineDefinition);
         });
-    }
-
-    /// Primary run activation previews the run in the inspector. The full run detail is only
-    /// opened from the explicit Open run action. On compact layouts the inspector is a dedicated
-    /// surface with no in-page Back control, so activation also opens that surface as a location.
-    pub fn open_pipeline_inspector(&mut self, run: &PipelineRun, compact: bool) {
-        if compact {
-            self.navigation_batch(|s| {
-                if !s.pipeline_inspector_open {
-                    s.begin_navigation();
-                }
-                s.preview_pipeline_run(run);
-                s.pipeline_detail_open = false;
-                s.pipeline_inspector_open = true;
-                s.request_focus(FocusTarget::PipelineList);
-            });
-        } else {
-            self.preview_pipeline_run(run);
-            self.pipeline_detail_open = false;
-            self.pipeline_inspector_open = false;
-            self.request_focus(FocusTarget::PipelineList);
-        }
-    }
-
-    /// Leave the compact inspector surface and return to the run list.
-    pub fn close_pipeline_inspector(&mut self) {
-        if !self.pipeline_inspector_open {
-            return;
-        }
-        self.navigation_batch(|s| {
-            s.begin_navigation();
-            s.pipeline_inspector_open = false;
-            s.request_focus(FocusTarget::PipelineList);
-        });
-    }
-
-    /// Whether the selected preview run still exists in the cached runs.
-    pub fn pipeline_inspector_has_run(&self) -> bool {
-        let Some(key) = self.selected_pipeline_run.as_deref() else {
-            return false;
-        };
-        self.snapshots
-            .values()
-            .flat_map(|snapshot| snapshot.runs.iter())
-            .any(|run| run.key() == key && self.repo_allowed(&run.org_url, &run.project, &run.repo))
     }
 
     /// Open a pipeline from a favourite. The definition opens beside the run list, which keeps
@@ -28571,159 +28440,6 @@ impl State {
         true
     }
 
-    /// Update the wide overview's inspector preview from keyboard focus or a cursor move. This
-    /// only touches local state and the SQLite cache; any missing REST read is started by
-    /// `poll`, so focus changes and render never start network work.
-    pub fn preview_pipeline_run(&mut self, run: &PipelineRun) {
-        let key = run.key();
-        let pipeline_key = format!("{}|{}|{}", run.org_url, run.project, run.pipeline_id);
-        if self.selected_pipeline_run.as_deref() == Some(key.as_str())
-            && self
-                .pipeline_preview
-                .as_ref()
-                .is_some_and(|preview| preview.key == key)
-        {
-            self.selected_pipeline = Some(pipeline_key);
-            return;
-        }
-        if self.selected_pipeline_run.as_deref() != Some(key.as_str()) {
-            self.reset_pipeline_inspector_disclosures();
-        }
-        self.selected_pipeline = Some(pipeline_key);
-        self.selected_pipeline_run = Some(key.clone());
-        self.pipeline_detail_open = false;
-        // Returning to the overview after detail reuses the open view instead of refetching.
-        if let Some(view) = &self.run_view
-            && view.key == key
-        {
-            self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
-            self.pipeline_preview = Some(RunPreview {
-                key: key.clone(),
-                detail: view.detail.clone(),
-                log: view.log.clone(),
-                request: self.pipeline_preview_seq,
-                ..RunPreview::default()
-            });
-            self.hydrate_preview_log(false);
-            return;
-        }
-        if self
-            .pipeline_preview
-            .as_ref()
-            .is_some_and(|preview| preview.key == key)
-        {
-            return;
-        }
-        self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
-        let request = self.pipeline_preview_seq;
-        let cached_detail = self
-            .db
-            .cache_get(&format!("run|{key}"))
-            .ok()
-            .flatten()
-            .and_then(|payload| serde_json::from_str::<RunDetail>(&payload).ok());
-        let mut preview = RunPreview {
-            key,
-            loading: true,
-            request,
-            ..RunPreview::default()
-        };
-        if let Some(detail) = cached_detail {
-            preview.detail = Some(detail);
-            preview.loading = false;
-        } else {
-            preview.need_detail = true;
-        }
-        self.pipeline_preview = Some(preview);
-        self.hydrate_preview_log(true);
-    }
-
-    /// Seed the preview's failed-task log from the existing cache or mark it for a poll read.
-    /// `replace` lets a freshly loaded detail reset the log choice; returning from detail keeps
-    /// the log the user already read.
-    fn hydrate_preview_log(&mut self, replace: bool) {
-        let Some(preview) = &self.pipeline_preview else {
-            return;
-        };
-        if !replace && preview.log.is_some() {
-            return;
-        }
-        let Some(detail) = preview.detail.clone() else {
-            return;
-        };
-        let Some(record) = choose_auto_log(&detail).cloned() else {
-            if let Some(preview) = &mut self.pipeline_preview {
-                preview.need_log = false;
-                preview.log_requested = false;
-                if replace {
-                    preview.log = None;
-                }
-            }
-            return;
-        };
-        let Some(log_id) = record.log_id else {
-            return;
-        };
-        let cache_key = format!(
-            "runlog|{}|{}|{}|{log_id}",
-            detail.run.org_url, detail.run.project, detail.run.id
-        );
-        let cached = self
-            .db
-            .cache_get(&cache_key)
-            .ok()
-            .flatten()
-            .and_then(|payload| serde_json::from_str::<RunLogCache>(&payload).ok());
-        let fresh = cached
-            .as_ref()
-            .and_then(|cache| age_secs(&cache.fetched_at))
-            .is_some_and(|age| age < 600);
-        let lines = cached.map(|cache| cache.lines).unwrap_or_default();
-        if let Some(preview) = &mut self.pipeline_preview {
-            if fresh
-                && preview
-                    .log
-                    .as_ref()
-                    .is_some_and(|log| log.record == record.id)
-            {
-                preview.need_log = false;
-                preview.log_requested = false;
-                return;
-            }
-            preview.log = Some(RunLog::new(record.id.clone(), lines, !fresh, None, true));
-            preview.need_log = !fresh;
-            preview.log_requested = false;
-        }
-    }
-
-    /// The detail cached/loaded for one run, checking the open detail before the preview slot.
-    pub fn run_detail_for_key(&self, key: &str) -> Option<&RunDetail> {
-        if let Some(view) = &self.run_view
-            && view.key == key
-            && let Some(detail) = &view.detail
-        {
-            return Some(detail);
-        }
-        self.pipeline_preview
-            .as_ref()
-            .filter(|preview| preview.key == key)
-            .and_then(|preview| preview.detail.as_ref())
-    }
-
-    /// The log cached/loaded for one run, checking the open detail before the preview slot.
-    pub fn run_log_for_key(&self, key: &str) -> Option<&RunLog> {
-        if let Some(view) = &self.run_view
-            && view.key == key
-            && let Some(log) = &view.log
-        {
-            return Some(log);
-        }
-        self.pipeline_preview
-            .as_ref()
-            .filter(|preview| preview.key == key)
-            .and_then(|preview| preview.log.as_ref())
-    }
-
     /// Clearing only the filters that exclude this pipeline keeps the rest of the overview's
     /// context intact, while guaranteeing the favourite's row is rendered for the focus handoff.
     fn reveal_pipeline_in_overview(&mut self, pipeline: &Pipeline) {
@@ -28767,7 +28483,6 @@ impl State {
             s.pr_reviewers_form = None;
             s.pr_review_sheet = None;
             s.pr_row_menu = None;
-            s.pr_preset_menu = None;
             s.pr_preset_rename = None;
             if let Some(previous) = s.selected_pr.clone() {
                 s.cancel_pr_background(&previous);
@@ -29535,28 +29250,37 @@ impl State {
 
     pub fn select_run(&mut self, run: &PipelineRun) {
         self.navigation_batch(|s| {
+            let key = run.key();
+            // Keep the overview/definition history entry on the activated row so Back/Forward
+            // returns to the same list context.
+            s.selected_pipeline_run = Some(key);
+            s.sync_current_history_run_selection();
             s.begin_navigation();
             s.open_run_detail_untracked(run, None);
             s.request_focus(FocusTarget::RunDetail);
         });
     }
 
+    /// Keep the current overview/definition history entry in step with a run selection before
+    /// navigating into run detail.
+    fn sync_current_history_run_selection(&mut self) {
+        if self.screen != Screen::Pipelines
+            || self.run_view.is_some()
+            || self.history.is_empty()
+            || self.history_index >= self.history.len()
+        {
+            return;
+        }
+        let entry = &mut self.history[self.history_index];
+        if entry.screen == Screen::Pipelines && entry.run_key.is_none() {
+            entry.selected_pipeline_run = self.selected_pipeline_run.clone();
+        }
+    }
+
     /// Open the run detail view without recording a navigation entry. History restores and the
     /// public `select_run` action both land here.
     fn open_run_detail_untracked(&mut self, run: &PipelineRun, tab: Option<RunDetailTab>) {
-        self.open_run_detail_untracked_seeded(run, tab, None);
-    }
-
-    fn open_run_detail_untracked_seeded(
-        &mut self,
-        run: &PipelineRun,
-        tab: Option<RunDetailTab>,
-        preview: Option<RunPreview>,
-    ) {
         let key = run.key();
-        if self.selected_pipeline_run.as_deref() != Some(key.as_str()) {
-            self.reset_pipeline_inspector_disclosures();
-        }
         self.selected_pipeline = Some(format!(
             "{}|{}|{}",
             run.org_url, run.project, run.pipeline_id
@@ -29580,23 +29304,15 @@ impl State {
             .ok()
             .flatten()
             .and_then(|payload| serde_json::from_str::<RunDetail>(&payload).ok());
-        let preview_seeded_detail = preview
-            .as_ref()
-            .is_some_and(|preview| preview.detail.is_some());
-        let detail = preview
-            .as_ref()
-            .and_then(|preview| preview.detail.clone())
-            .or(cached);
-        let log = preview.and_then(|preview| preview.log);
-        let needs_load = detail
+        let needs_load = cached
             .as_ref()
             .is_none_or(|detail| !self.run_detail_usable(detail));
         self.run_view = Some(RunView {
             key: key.clone(),
-            detail,
+            detail: cached,
             loading: needs_load,
             error: None,
-            log,
+            log: None,
             stage_overrides: HashMap::new(),
             artifacts_expanded: false,
             ..RunView::default()
@@ -29617,43 +29333,11 @@ impl State {
         }
         if needs_load {
             self.load_run(&key, run.org_url.clone(), run.project.clone(), run.id);
-            // A preview already painted its detail/log; keep that surface visible while the
-            // background refresh runs instead of replacing it with an empty loading/error shell.
-            if preview_seeded_detail && let Some(view) = &mut self.run_view {
-                view.loading = false;
-                view.error = None;
-            }
         }
     }
 
-    /// Open the run detail on its Evidence tab from an inspector hint, reusing the preview's
-    /// already loaded detail/log instead of showing an empty shell while a refresh runs.
-    pub fn open_pipeline_run_evidence(&mut self, run: &PipelineRun) {
-        self.open_pipeline_run_with_tab(run, RunDetailTab::Evidence);
-    }
-
-    /// Open the run detail on Timeline from the inspector's failure hint, keeping the preview's
-    /// loaded detail/log so the failed step's log is visible in the right pane immediately.
-    pub fn open_pipeline_run_log(&mut self, run: &PipelineRun) {
-        self.open_pipeline_run_with_tab(run, RunDetailTab::Timeline);
-    }
-
-    fn open_pipeline_run_with_tab(&mut self, run: &PipelineRun, tab: RunDetailTab) {
-        self.navigation_batch(|s| {
-            let key = run.key();
-            let preview = s
-                .pipeline_preview
-                .as_ref()
-                .filter(|preview| preview.key == key)
-                .cloned();
-            s.begin_navigation();
-            s.open_run_detail_untracked_seeded(run, Some(tab), preview);
-            s.request_focus(FocusTarget::RunDetail);
-        });
-    }
-
-    /// Leave the run detail. Background polling stops with it; the last loaded detail and log
-    /// seed the overview inspector so returning keeps the selection, scroll and failure hint.
+    /// Leave the run detail. Background polling stops with it while the run list keeps the
+    /// selected row and context for returning.
     pub fn close_run(&mut self) {
         if self.run_view.is_none() {
             return;
@@ -29667,36 +29351,7 @@ impl State {
 
     fn leave_run_detail_untracked(&mut self) {
         if let Some(view) = self.run_view.take() {
-            self.pipeline_preview_seq = self.pipeline_preview_seq.wrapping_add(1);
-            let key = view.key.clone();
-            let existing = self
-                .pipeline_preview
-                .take()
-                .filter(|preview| preview.key == key);
-            let detail = view
-                .detail
-                .or_else(|| existing.as_ref().and_then(|preview| preview.detail.clone()));
-            let log = view
-                .log
-                .or_else(|| existing.as_ref().and_then(|preview| preview.log.clone()));
-            let mut preview = RunPreview {
-                key: key.clone(),
-                detail,
-                log,
-                request: self.pipeline_preview_seq,
-                ..RunPreview::default()
-            };
-            // No failed log selected while detail is known: seed from cache/pending.
-            if preview.detail.is_some() && preview.log.is_none() {
-                self.pipeline_preview = Some(preview);
-                self.hydrate_preview_log(true);
-            } else {
-                preview.loading = false;
-                preview.need_detail = preview.detail.is_none();
-                preview.need_log = false;
-                self.pipeline_preview = Some(preview);
-            }
-            self.selected_pipeline_run = Some(key);
+            self.selected_pipeline_run = Some(view.key);
         }
         self.run_view = None;
         self.next_run_refresh = None;
@@ -30561,7 +30216,10 @@ impl State {
         }
         let key = run.key();
         let approval_label = self
-            .run_detail_for_key(&key)
+            .run_view
+            .as_ref()
+            .filter(|view| view.key == key)
+            .and_then(|view| view.detail.as_ref())
             .and_then(|detail| {
                 detail
                     .records
@@ -30860,7 +30518,7 @@ impl State {
             .filter(|log| log.record == record)
     }
 
-    /// Remove a resolved approval from the local run detail/preview after the server accepted
+    /// Remove a resolved approval from the local run detail after the server accepted
     /// the PATCH; the following refresh reconciles the full server state.
     fn remove_run_approval(&mut self, key: &str, approval_id: &str) {
         if let Some(detail) = self
@@ -30868,16 +30526,6 @@ impl State {
             .as_mut()
             .filter(|view| view.key == key)
             .and_then(|view| view.detail.as_mut())
-        {
-            detail
-                .approvals
-                .retain(|approval| !approval.id.eq_ignore_ascii_case(approval_id));
-        }
-        if let Some(detail) = self
-            .pipeline_preview
-            .as_mut()
-            .filter(|preview| preview.key == key)
-            .and_then(|preview| preview.detail.as_mut())
         {
             detail
                 .approvals
@@ -31520,94 +31168,11 @@ impl State {
                         {
                             self.refresh_open_run();
                         }
-                        if let Some(preview) = &mut self.pipeline_preview
-                            && preview.key == key
-                            && self.backend.is_some()
-                        {
-                            preview.need_detail = true;
-                            preview.detail_requested = false;
-                        }
                     }
                     Err(err) => {
                         if let Some(modal) = &mut self.confirm_run_approval {
                             modal.busy = false;
                             modal.error = Some(err);
-                        }
-                    }
-                }
-                true
-            }
-            Msg::RunPreviewDetail {
-                key,
-                request,
-                result,
-            } => {
-                let current = self
-                    .pipeline_preview
-                    .as_ref()
-                    .is_some_and(|preview| preview.key == key && preview.request == request);
-                match result {
-                    Ok(detail) => {
-                        if let Ok(payload) = serde_json::to_string(&detail) {
-                            let _ = self.db.cache_put(&format!("run|{key}"), &payload);
-                        }
-                        if current {
-                            if let Some(preview) = &mut self.pipeline_preview {
-                                preview.detail = Some(detail);
-                                preview.loading = false;
-                                preview.error = None;
-                                preview.need_detail = false;
-                                preview.detail_requested = false;
-                            }
-                            self.hydrate_preview_log(true);
-                        }
-                    }
-                    Err(err) => {
-                        if current && let Some(preview) = &mut self.pipeline_preview {
-                            preview.loading = false;
-                            preview.error = Some(err);
-                            preview.need_detail = false;
-                            preview.detail_requested = false;
-                        }
-                    }
-                }
-                true
-            }
-            Msg::RunPreviewLog {
-                key,
-                request,
-                record,
-                cache_key,
-                result,
-            } => {
-                if let Ok(lines) = &result
-                    && let Ok(payload) = serde_json::to_string(&RunLogCache {
-                        fetched_at: now_iso(),
-                        lines: lines.clone(),
-                    })
-                {
-                    let _ = self.db.cache_put(&cache_key, &payload);
-                }
-                let current = self.pipeline_preview.as_ref().is_some_and(|preview| {
-                    preview.key == key
-                        && preview.request == request
-                        && preview.log.as_ref().is_some_and(|log| log.record == record)
-                });
-                if current && let Some(preview) = &mut self.pipeline_preview {
-                    preview.need_log = false;
-                    preview.log_requested = false;
-                    if let Some(log) = &mut preview.log {
-                        match result {
-                            Ok(lines) => {
-                                log.lines = lines;
-                                log.loading = false;
-                                log.error = None;
-                                log.refilter();
-                            }
-                            Err(err) => {
-                                log.loading = false;
-                                log.error = Some(err);
-                            }
                         }
                     }
                 }
@@ -32559,10 +32124,10 @@ impl State {
                         if self.selected_repo.as_deref() != Some(repo.key().as_str()) {
                             self.selected_repo = Some(repo.key());
                         }
-                        self.show_repo_pull_requests();
                         if !self.repo_pr_filter.includes(RepoPrStatus::Open) {
                             self.set_repo_pr_filter(RepoPrFilter::All);
                         }
+                        self.show_repo_pull_requests();
                         self.open_repo_pr(&pr);
                         self.toast(format!("Pull request #{} created", pr.id), false);
                     }
@@ -34491,134 +34056,6 @@ impl State {
         started > 0
     }
 
-    /// Start at most one missing preview detail or failed-task log read for the current cursor.
-    /// The request generation on `RunPreview` lets stale replies be ignored; render only reads
-    /// the preview and never starts worker work.
-    fn poll_pipeline_preview(&mut self) -> bool {
-        let Some(preview) = &self.pipeline_preview else {
-            return false;
-        };
-        if !preview.need_detail && !preview.need_log {
-            return false;
-        }
-        let backend = self.backend.clone();
-        let mut changed = false;
-
-        let key = preview.key.clone();
-        let request = preview.request;
-        let want_detail = preview.need_detail && !preview.detail_requested;
-        let want_log = preview.need_log && !preview.log_requested;
-        let log_record = preview.log.as_ref().map(|log| log.record.clone());
-        let log_target = log_record.as_deref().and_then(|record_id| {
-            preview.detail.as_ref().and_then(|detail| {
-                let record = detail
-                    .records
-                    .iter()
-                    .find(|record| record.id == record_id)?;
-                let log_id = record.log_id?;
-                Some((
-                    record_id.to_string(),
-                    detail.run.org_url.clone(),
-                    detail.run.project.clone(),
-                    detail.run.id,
-                    log_id,
-                ))
-            })
-        });
-
-        if want_detail {
-            if let Some(backend) = backend.clone()
-                && let Some((org_url, project, id)) = split_key(&key)
-                && let Ok(id) = id.parse::<i64>()
-            {
-                if let Some(preview) = &mut self.pipeline_preview {
-                    preview.detail_requested = true;
-                    preview.loading = true;
-                }
-                let shared = Arc::clone(&self.shared);
-                let worker_key = key.clone();
-                let spawned = thread::Builder::new()
-                    .name("devbridge-run-preview-detail".into())
-                    .spawn(move || {
-                        let result = backend
-                            .run_detail(&org_url, &project, id)
-                            .map_err(|err| err.message());
-                        shared.post(Msg::RunPreviewDetail {
-                            key: worker_key,
-                            request,
-                            result,
-                        });
-                    });
-                if spawned.is_err()
-                    && let Some(preview) = &mut self.pipeline_preview
-                {
-                    preview.detail_requested = false;
-                    preview.loading = false;
-                    preview.error = Some("Could not start the run detail reader.".into());
-                }
-                changed = true;
-            } else if let Some(preview) = &mut self.pipeline_preview {
-                preview.need_detail = false;
-                preview.loading = false;
-                if backend.is_none() && preview.error.is_none() {
-                    preview.error = Some("No Azure DevOps provider is available.".into());
-                }
-            }
-        }
-
-        if want_log {
-            if let Some((record, org_url, project, build_id, log_id)) = log_target {
-                if let Some(backend) = backend {
-                    if let Some(preview) = &mut self.pipeline_preview {
-                        preview.log_requested = true;
-                        if let Some(log) = &mut preview.log {
-                            log.loading = true;
-                        }
-                    }
-                    let cache_key = format!("runlog|{org_url}|{project}|{build_id}|{log_id}");
-                    let shared = Arc::clone(&self.shared);
-                    let worker_key = key.clone();
-                    let spawned = thread::Builder::new()
-                        .name("devbridge-run-preview-log".into())
-                        .spawn(move || {
-                            let result = backend
-                                .run_log(&org_url, &project, build_id, log_id)
-                                .map_err(|err| err.message());
-                            shared.post(Msg::RunPreviewLog {
-                                key: worker_key,
-                                request,
-                                record,
-                                cache_key,
-                                result,
-                            });
-                        });
-                    if spawned.is_err()
-                        && let Some(preview) = &mut self.pipeline_preview
-                    {
-                        preview.log_requested = false;
-                        preview.need_log = false;
-                        if let Some(log) = &mut preview.log {
-                            log.loading = false;
-                            log.error = Some("Could not start the run log reader.".into());
-                        }
-                    }
-                    changed = true;
-                } else if let Some(preview) = &mut self.pipeline_preview {
-                    preview.need_log = false;
-                    if let Some(log) = &mut preview.log {
-                        log.loading = false;
-                    }
-                }
-            } else if let Some(preview) = &mut self.pipeline_preview {
-                preview.need_log = false;
-                if let Some(log) = &mut preview.log {
-                    log.loading = false;
-                }
-            }
-        }
-        changed
-    }
-
     /// Whether the open run's background refresh is due. A settled or closed run clears the
     /// schedule so polling stops. The deadline is consumed before the request starts, which
     /// keeps a slow reply from overlapping the next poll.
@@ -34842,7 +34279,6 @@ impl State {
         {
             tx.wake_at(next);
         }
-        changed |= self.poll_pipeline_preview();
         changed |= self.start_pending_log_save(tx);
         if self.screen == Screen::Pipelines && self.run_view.is_some() {
             if let Some(record_id) = self.run_failed_scroll_pending.take() {
@@ -35053,6 +34489,9 @@ impl State {
                 {
                     self.load_repo_readme(&repo, false);
                     loaded = true;
+                }
+                if self.screen == Screen::Repositories && self.repo_mode == RepoMode::PullRequests {
+                    loaded |= self.ensure_repo_pr_pages();
                 }
                 changed |= loaded;
             }
@@ -38004,6 +37443,7 @@ mod tests {
             build_number: "20261201.1".into(),
             status: "completed".into(),
             result: "failed".into(),
+            requested_by: "Sam Okafor".into(),
             queue_time: "2026-12-01T00:00:00Z".into(),
             ..PipelineRun::default()
         };
@@ -38015,6 +37455,7 @@ mod tests {
             build_number: "20261202.4".into(),
             status: "inProgress".into(),
             result: "none".into(),
+            requested_by: "Alex Morgan".into(),
             queue_time: "2026-12-02T00:00:00Z".into(),
             ..PipelineRun::default()
         };
@@ -38052,13 +37493,16 @@ mod tests {
             "terminal failed run is preserved, active rows merged and sorted newest first"
         );
         assert!(runs.iter().any(|run| run.id == 3120 && run.failed()));
-        assert!(
-            state
-                .notification_log
-                .iter()
-                .any(|notification| notification.title == "Pipeline run failed"),
-            "a run that fails between polls still notifies from the merged list"
+        assert_eq!(
+            state.notification_log.len(),
+            1,
+            "only the signed-in user's failed run notifies from the merged list"
         );
+        assert_eq!(state.notification_log[0].title, "Pipeline run failed");
+        assert!(matches!(
+            state.notification_log[0].target,
+            NotificationTarget::PipelineRun { run_id: 8842, .. }
+        ));
         assert!(!state.running_runs_in_flight.contains(&key));
 
         let mut many: Vec<PipelineRun> = (0..130)
@@ -38705,7 +38149,7 @@ mod tests {
     }
 
     #[test]
-    fn history_round_trips_pipeline_definition_inspector_and_run_tabs() {
+    fn history_round_trips_pipeline_definition_and_run_tabs() {
         let mut state = State::init();
         crate::fixtures::pipelines_overview(&mut state);
         state.backend = None;
@@ -38729,20 +38173,15 @@ mod tests {
         state.commit_navigation();
         assert!(state.pipeline_detail_open);
         assert!(state.run_view.is_none());
-        state.open_pipeline_inspector(&run, true);
-        state.commit_navigation();
-        assert!(state.pipeline_inspector_open);
-        assert!(!state.pipeline_detail_open);
-        assert!(state.run_view.is_none());
-        assert_eq!(
-            state.selected_pipeline_run.as_deref(),
-            Some(run_key.as_str())
-        );
         state.select_run(&run);
         state.commit_navigation();
         assert!(state.run_view.is_some());
         assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
         assert!(!state.pipeline_detail_open);
+        assert_eq!(
+            state.selected_pipeline_run.as_deref(),
+            Some(run_key.as_str())
+        );
         state.set_run_detail_tab(RunDetailTab::Evidence);
         state.commit_navigation();
         assert_eq!(state.run_detail_tab, RunDetailTab::Evidence);
@@ -38752,33 +38191,19 @@ mod tests {
         assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
         state.go_back();
         assert!(state.run_view.is_none());
-        assert!(state.pipeline_inspector_open);
-        assert!(!state.pipeline_detail_open);
+        assert!(state.pipeline_detail_open);
         assert_eq!(
             state.selected_pipeline_run.as_deref(),
-            Some(run_key.as_str())
+            Some(run_key.as_str()),
+            "Back to the definition keeps the activated run selected"
         );
-        assert!(
-            state
-                .pipeline_preview
-                .as_ref()
-                .is_some_and(|preview| preview.key == run_key)
-        );
-        state.go_back();
-        assert!(state.pipeline_detail_open);
-        assert!(!state.pipeline_inspector_open);
-        assert!(state.run_view.is_none());
         state.go_back();
         assert!(!state.pipeline_detail_open);
-        assert!(!state.pipeline_inspector_open);
         assert!(state.run_view.is_none());
         assert!(!state.can_go_back());
 
         state.go_forward();
         assert!(state.pipeline_detail_open);
-        state.go_forward();
-        assert!(state.pipeline_inspector_open);
-        assert!(state.run_view.is_none());
         state.go_forward();
         assert!(state.run_view.is_some());
         assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
@@ -40312,6 +39737,73 @@ mod tests {
         assert!(!loaded.is_protected("alpha"));
     }
     #[test]
+    fn repository_refs_list_orders_protected_branches_first_with_wildcard_policies() {
+        let mut state = State::init();
+        crate::fixtures::repositories(&mut state);
+        let repo = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.repos.iter())
+            .find(|repo| repo.name == "Catalog")
+            .cloned()
+            .expect("Catalog fixture repo");
+        let key = branch_key(&repo.org_url, &repo.project, &repo.name);
+        let scopes = crate::fixtures::branch_policy_scopes_for_test(&repo.id, &repo.name);
+        let branches: Vec<String> = ["alpha", "feature/x", "release/7.2", "main", "zeta"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let protected = protected_branches(&scopes, &repo.id, "main", &branches);
+        assert!(protected.contains(&"main".to_string()));
+        assert!(
+            protected.contains(&"release/7.2".to_string()),
+            "the wildcard release policy matches release/7.2"
+        );
+        assert!(state.apply(Msg::RepoBranches {
+            key,
+            result: Ok(BranchLoad {
+                branches,
+                commits: HashMap::new(),
+                protected,
+                protection_loaded: true,
+                policy_scopes: scopes,
+            }),
+        }));
+        let list = state.repo_branch_list(&repo).expect("refs list");
+        let names: Vec<&str> = list
+            .filtered_branches()
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            names,
+            ["main", "release/7.2", "alpha", "feature/x", "zeta"],
+            "Refs mirrors the canonical protected-first branch order"
+        );
+        assert!(list.is_protected("main"));
+        assert!(list.is_protected("release/7.2"));
+        assert!(!list.is_protected("alpha"));
+        state
+            .repo_branch_lists
+            .get_mut(&branch_key(&repo.org_url, &repo.project, &repo.name))
+            .expect("refs list")
+            .search = TextEdit::new("a");
+        let filtered: Vec<&str> = state
+            .repo_branch_list(&repo)
+            .expect("refs list")
+            .filtered_branches()
+            .into_iter()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            filtered,
+            ["main", "release/7.2", "alpha", "feature/x", "zeta"],
+            "filtering keeps protected branches ahead of unprotected matches"
+        );
+        assert!(state.shared.drain().is_empty());
+    }
+
+    #[test]
     fn branch_suggestions_put_protected_first_then_current_and_keep_filtering() {
         let mut state = State::init();
         let org_url = org().url;
@@ -41118,7 +40610,7 @@ mod tests {
         assert_eq!(state.repo_pr_history.scope, repo.key());
         assert!(!state.repo_pr_history.abandoned.loading);
         // A repeated ensure call never starts a second worker while the first is in flight.
-        state.ensure_repo_pr_history();
+        state.ensure_repo_pr_pages();
         assert_eq!(state.repo_pr_history.merged.page, 0);
         assert!(state.repo_pr_history.merged.loading);
         // All adds the abandoned track while the merged page is still loading.
@@ -41682,6 +41174,120 @@ mod tests {
             vec![history_abandoned.id, snapshot_abandoned.id],
             "the Abandoned list shows the same rows newest created first"
         );
+    }
+
+    #[test]
+    fn repository_pr_auto_load_starts_missing_pages_once_and_guards_replies() {
+        let (mut state, repo) = history_state();
+        state.repo_mode = RepoMode::Files;
+        state.set_repo_mode(RepoMode::PullRequests);
+        assert!(
+            state.repo_pr_history.open.loading,
+            "entry starts the open page"
+        );
+        assert_eq!(state.repo_pr_history.open.page, 0);
+        assert_eq!(state.repo_pr_history.scope, repo.key());
+        assert!(
+            !state.repo_pr_history.merged.loading && !state.repo_pr_history.abandoned.loading,
+            "the Open filter starts no closed history"
+        );
+        assert!(
+            !state.ensure_repo_pr_pages(),
+            "a repeated ensure never duplicates the in-flight page"
+        );
+        assert_eq!(state.repo_pr_history.open.page, 0);
+
+        let pr = open_pr(23_200, "auto-loaded repository open row");
+        let mut pr = pr;
+        pr.repo = repo.name.clone();
+        assert!(state.apply(Msg::RepoPrHistoryPage {
+            scope: repo.key(),
+            status: RepoPrStatus::Open,
+            page: 0,
+            result: Ok(RepoPrHistoryPage {
+                rows: vec![pr.clone()],
+                has_more: true,
+            }),
+        }));
+        assert!(state.repo_pr_history.open.loaded);
+        assert_eq!(state.repo_pr_history.open.page, 1);
+        assert!(
+            !state.ensure_repo_pr_pages(),
+            "later open pages stay lazy until scroll, keyboard or near-end navigation"
+        );
+        assert_eq!(state.repo_pr_history.open.page, 1);
+
+        state.set_repo_pr_filter(RepoPrFilter::All);
+        assert!(
+            !state.repo_pr_history.open.loading,
+            "the already loaded open stream is not restarted by All"
+        );
+        assert!(state.repo_pr_history.merged.loading);
+        assert!(state.repo_pr_history.abandoned.loading);
+        assert_eq!(state.repo_pr_history.merged.page, 0);
+
+        // Stale scope, page and idle-track replies are ignored.
+        let merged_row = history_pr(23_201, "completed", "stale merged reply", 900);
+        assert!(!state.apply(Msg::RepoPrHistoryPage {
+            scope: "other|repo|scope".into(),
+            status: RepoPrStatus::Merged,
+            page: 0,
+            result: Ok(RepoPrHistoryPage {
+                rows: vec![merged_row.clone()],
+                has_more: false,
+            }),
+        }));
+        assert!(!state.apply(Msg::RepoPrHistoryPage {
+            scope: repo.key(),
+            status: RepoPrStatus::Merged,
+            page: 4,
+            result: Ok(RepoPrHistoryPage {
+                rows: vec![merged_row.clone()],
+                has_more: false,
+            }),
+        }));
+        assert!(state.repo_pr_history.merged.rows.is_empty());
+        assert!(state.repo_pr_history.merged.loading);
+
+        // A failed first open page stops auto retries until the explicit Retry action.
+        state.reset_repo_pr_history();
+        state.repo_pr_filter = RepoPrFilter::Open;
+        assert!(state.ensure_repo_pr_pages());
+        assert!(state.repo_pr_history.open.loading);
+        assert!(!state.apply(Msg::RepoPrHistoryPage {
+            scope: repo.key(),
+            status: RepoPrStatus::Open,
+            page: 1,
+            result: Ok(RepoPrHistoryPage {
+                rows: vec![pr.clone()],
+                has_more: false,
+            }),
+        }));
+        assert!(state.repo_pr_history.open.loading);
+        assert!(state.apply(Msg::RepoPrHistoryPage {
+            scope: repo.key(),
+            status: RepoPrStatus::Open,
+            page: 0,
+            result: Err("offline".into()),
+        }));
+        assert_eq!(state.repo_pr_history.open.error.as_deref(), Some("offline"));
+        assert!(!state.repo_pr_history.open.loading);
+        assert!(
+            !state.ensure_repo_pr_pages(),
+            "a failed track waits for the explicit retry action"
+        );
+        state.retry_repo_pr_history();
+        assert!(state.repo_pr_history.open.loading);
+        assert!(state.repo_pr_history.open.error.is_none());
+
+        // Opening a PR detail also starts a missing open page.
+        state.reset_repo_pr_history();
+        state.repo_mode = RepoMode::Files;
+        state.open_repo_pr(&pr);
+        assert_eq!(state.repo_mode, RepoMode::PullRequests);
+        assert!(state.repo_pr_history.open.loading);
+        assert_eq!(state.repo_pr_history.open.page, 0);
+        assert_eq!(state.selected_pr.as_deref(), Some(pr.key().as_str()));
     }
 
     #[test]
@@ -50466,7 +50072,10 @@ stages:
         state.open_pr_presets();
         state.delete_pr_preset(0);
         assert!(state.pr_presets.is_empty());
-        assert!(!state.pr_presets_open);
+        assert!(
+            state.pr_presets_open,
+            "deleting keeps the management panel open"
+        );
         assert_eq!(
             state.db.pref(PR_FILTER_PRESETS_PREF).unwrap().as_deref(),
             Some("[]")
@@ -53802,9 +53411,9 @@ stages:
             .snapshots
             .values()
             .flat_map(|snapshot| snapshot.prs_open.iter())
-            .find(|pr| pr.id == 31915)
+            .find(|pr| pr.id == 31931)
             .cloned()
-            .expect("catalog PR");
+            .expect("authored PR");
         let key = pr.key();
         let cache_key = format!("policies|{}", key);
         assert!(state.apply(Msg::Policies {
@@ -53825,11 +53434,11 @@ stages:
             quiet: true,
         }));
         assert_eq!(state.notification_log.len(), 1);
-        assert_eq!(state.notification_log[0].title, "Checks failed on #31915");
-        assert_eq!(state.notification_log[0].body, "Catalog #31915: Build");
+        assert_eq!(state.notification_log[0].title, "Checks failed on #31931");
+        assert_eq!(state.notification_log[0].body, "GatewayApi #31931: Build");
         assert!(matches!(
             state.notification_log[0].target,
-            NotificationTarget::PullRequest { id: 31915, .. }
+            NotificationTarget::PullRequest { id: 31931, .. }
         ));
 
         assert!(state.apply(Msg::Policies {
@@ -53851,7 +53460,7 @@ stages:
             quiet: true,
         }));
         assert_eq!(state.notification_log.len(), 2);
-        assert_eq!(state.notification_log[1].title, "Checks passed on #31915");
+        assert_eq!(state.notification_log[1].title, "Checks passed on #31931");
     }
 
     #[test]
@@ -53912,7 +53521,7 @@ stages:
         assert!(state.apply(Msg::Threads {
             key: key.clone(),
             request: 3,
-            result: Ok(vec![mention_thread]),
+            result: Ok(vec![mention_thread.clone()]),
         }));
         assert_eq!(state.notification_log.len(), 2);
         assert_eq!(
@@ -53923,11 +53532,298 @@ stages:
         // A stale thread reply is ignored and does not emit a notification.
         state.pr_threads_in_flight.insert(key.clone(), 4);
         state.apply(Msg::Threads {
-            key,
+            key: key.clone(),
             request: 3,
             result: Ok(vec![]),
         });
         assert_eq!(state.notification_log.len(), 2);
+
+        // Once unfollowed, another user's PR no longer notifies for new activity.
+        state.toggle_pr_follow(&pr);
+        assert!(!state.is_pr_followed(&pr));
+        let mut after_unfollow = mention_thread;
+        after_unfollow
+            .comments
+            .push(notify_comment(104, "Sam Okafor", "Another update"));
+        state.pr_threads_in_flight.insert(key.clone(), 5);
+        assert!(state.apply(Msg::Threads {
+            key,
+            request: 5,
+            result: Ok(vec![after_unfollow]),
+        }));
+        assert_eq!(state.notification_log.len(), 2);
+    }
+
+    #[test]
+    fn notifications_detect_followed_pr_checks_until_unfollowed() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let pr = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 31915)
+            .cloned()
+            .expect("other user's PR");
+        state.toggle_pr_follow(&pr);
+        assert!(state.is_pr_followed(&pr));
+        let key = pr.key();
+        let cache_key = format!("policies|{}", key);
+        assert!(state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: cache_key.clone(),
+            result: Ok(vec![notify_policy("Build", "queued")]),
+            quiet: true,
+        }));
+        assert!(state.notification_log.is_empty());
+        assert!(state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: cache_key.clone(),
+            result: Ok(vec![notify_policy("Build", "rejected")]),
+            quiet: true,
+        }));
+        assert_eq!(state.notification_log.len(), 1);
+        assert_eq!(state.notification_log[0].title, "Checks failed on #31915");
+        assert!(matches!(
+            state.notification_log[0].target,
+            NotificationTarget::PullRequest { id: 31915, .. }
+        ));
+
+        state.toggle_pr_follow(&pr);
+        assert!(!state.is_pr_followed(&pr));
+        assert!(state.apply(Msg::Policies {
+            key: key.clone(),
+            cache_key: cache_key.clone(),
+            result: Ok(vec![notify_policy("Build", "approved")]),
+            quiet: true,
+        }));
+        assert_eq!(
+            state.notification_log.len(),
+            1,
+            "unfollowing stops check notifications for another user's PR"
+        );
+
+        // An unfollowed PR by someone else never notifies on check transitions.
+        let other = state
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 1207)
+            .cloned()
+            .expect("unfollowed PR");
+        let other_key = other.key();
+        let other_cache_key = format!("policies|{}", other_key);
+        assert!(state.apply(Msg::Policies {
+            key: other_key.clone(),
+            cache_key: other_cache_key.clone(),
+            result: Ok(vec![notify_policy("Build", "queued")]),
+            quiet: true,
+        }));
+        assert!(state.apply(Msg::Policies {
+            key: other_key,
+            cache_key: other_cache_key,
+            result: Ok(vec![notify_policy("Build", "rejected")]),
+            quiet: true,
+        }));
+        assert_eq!(state.notification_log.len(), 1);
+    }
+
+    #[test]
+    fn notifications_ignore_other_users_items_and_unknown_users() {
+        let mut state = State::init();
+        crate::fixtures::pull_requests(&mut state);
+        let snapshot = state
+            .snapshots
+            .values()
+            .find(|snapshot| snapshot.project == "Platform")
+            .cloned()
+            .expect("fixture snapshot");
+        let snap_key = Snapshot::key(&snapshot.org_url, &snapshot.project);
+        assert!(state.apply(Msg::Snapshot(Box::new(snapshot.clone()))));
+        assert!(state.notification_log.is_empty());
+
+        let base_run = snapshot.runs[0].clone();
+        let other_failed = PipelineRun {
+            id: 88_101,
+            status: "completed".into(),
+            result: "failed".into(),
+            requested_by: "Marta Kovač".into(),
+            ..base_run.clone()
+        };
+        assert!(state.apply(Msg::RunsRefreshed {
+            key: snap_key.clone(),
+            result: Ok(vec![other_failed.clone()]),
+        }));
+        assert!(
+            state.notification_log.is_empty(),
+            "another user's failed run does not notify"
+        );
+
+        let own_failed = PipelineRun {
+            id: 88_102,
+            status: "completed".into(),
+            result: "failed".into(),
+            requested_by: "ALEX@CONTOSO.COM".into(),
+            ..base_run.clone()
+        };
+        assert!(state.apply(Msg::RunsRefreshed {
+            key: snap_key.clone(),
+            result: Ok(vec![other_failed.clone(), own_failed.clone()]),
+        }));
+        assert_eq!(state.notification_log.len(), 1);
+        assert!(matches!(
+            state.notification_log[0].target,
+            NotificationTarget::PipelineRun { run_id: 88_102, .. }
+        ));
+
+        let mut own_run = own_failed.clone();
+        own_run.status = "inProgress".into();
+        own_run.result = String::new();
+        own_run.requested_by = "Alex Morgan".into();
+        let run_key = own_run.key();
+        state.run_view = Some(RunView {
+            key: run_key.clone(),
+            detail: None,
+            loading: true,
+            error: None,
+            log: None,
+            stage_overrides: HashMap::new(),
+            artifacts_expanded: false,
+            ..RunView::default()
+        });
+        let other_approval = PipelineApproval {
+            id: "approval-other".into(),
+            status: "pending".into(),
+            steps: vec![crate::model::ApprovalStep {
+                assigned_approver: crate::model::ApprovalIdentity {
+                    id: "id-sam".into(),
+                    display_name: "Sam Okafor".into(),
+                    unique_name: "sam.okafor@contoso.com".into(),
+                },
+                status: "pending".into(),
+                ..crate::model::ApprovalStep::default()
+            }],
+            ..PipelineApproval::default()
+        };
+        let own_approval = PipelineApproval {
+            id: "approval-mine".into(),
+            status: "pending".into(),
+            steps: vec![crate::model::ApprovalStep {
+                assigned_approver: crate::model::ApprovalIdentity {
+                    id: "id-alex".into(),
+                    display_name: String::new(),
+                    unique_name: "ALEX@CONTOSO.COM".into(),
+                },
+                status: "pending".into(),
+                ..crate::model::ApprovalStep::default()
+            }],
+            ..PipelineApproval::default()
+        };
+        assert!(state.apply(Msg::RunDetail {
+            key: run_key.clone(),
+            result: Ok(RunDetail {
+                run: own_run.clone(),
+                approvals: vec![other_approval.clone()],
+                ..RunDetail::default()
+            }),
+        }));
+        assert_eq!(
+            state.notification_log.len(),
+            1,
+            "an approval assigned to someone else does not notify on the user's own run"
+        );
+        assert!(state.apply(Msg::RunDetail {
+            key: run_key.clone(),
+            result: Ok(RunDetail {
+                run: own_run.clone(),
+                approvals: vec![other_approval, own_approval],
+                ..RunDetail::default()
+            }),
+        }));
+        assert_eq!(state.notification_log.len(), 2);
+        assert_eq!(state.notification_log[1].title, "Approval needed");
+        assert!(matches!(
+            state.notification_log[1].target,
+            NotificationTarget::Approval { approval_id: ref id, .. } if id == "approval-mine"
+        ));
+
+        // Without a known signed-in user, no event fires even for items previously tied to Alex.
+        let mut unknown = State::init();
+        crate::fixtures::pull_requests(&mut unknown);
+        let followed = unknown
+            .snapshots
+            .values()
+            .flat_map(|snapshot| snapshot.prs_open.iter())
+            .find(|pr| pr.id == 31915)
+            .cloned()
+            .expect("followed PR");
+        unknown.followed_prs.insert(followed.key());
+        unknown.env.user = None;
+        let mut new_pr = snapshot.prs_open[0].clone();
+        new_pr.id = 99_100;
+        new_pr.reviewers = vec![notify_reviewer("Alex Morgan", "alex@contoso.com", 0)];
+        let mut with_new_pr = snapshot.clone();
+        with_new_pr.prs_open.push(new_pr);
+        assert!(unknown.apply(Msg::Snapshot(Box::new(with_new_pr.clone()))));
+        assert!(unknown.apply(Msg::Snapshot(Box::new(with_new_pr))));
+        let own_pr = snapshot
+            .prs_open
+            .iter()
+            .find(|pr| pr.id == 31931)
+            .cloned()
+            .expect("authored PR");
+        for status in ["queued", "rejected"] {
+            unknown.apply(Msg::Policies {
+                key: own_pr.key(),
+                cache_key: format!("policies|{}", own_pr.key()),
+                result: Ok(vec![notify_policy("Build", status)]),
+                quiet: true,
+            });
+        }
+        let mut running = own_run.clone();
+        running.id = 99_101;
+        running.status = "inProgress".into();
+        running.result = String::new();
+        unknown.apply(Msg::RunsRefreshed {
+            key: snap_key.clone(),
+            result: Ok(vec![running]),
+        });
+        let mut failed = own_run.clone();
+        failed.id = 99_101;
+        failed.status = "completed".into();
+        failed.result = "failed".into();
+        unknown.apply(Msg::RunsRefreshed {
+            key: snap_key.clone(),
+            result: Ok(vec![failed]),
+        });
+        let unknown_run_key = own_run.key();
+        unknown.run_view = Some(RunView {
+            key: unknown_run_key.clone(),
+            detail: None,
+            loading: true,
+            error: None,
+            log: None,
+            stage_overrides: HashMap::new(),
+            artifacts_expanded: false,
+            ..RunView::default()
+        });
+        unknown.apply(Msg::RunDetail {
+            key: unknown_run_key,
+            result: Ok(RunDetail {
+                run: own_run,
+                approvals: vec![PipelineApproval {
+                    id: "approval-unknown".into(),
+                    status: "pending".into(),
+                    ..PipelineApproval::default()
+                }],
+                ..RunDetail::default()
+            }),
+        });
+        assert!(
+            unknown.notification_log.is_empty(),
+            "unknown users receive no notifications: {:?}",
+            unknown.notification_log
+        );
     }
 
     #[test]
@@ -53946,6 +53842,7 @@ stages:
         run.build_number = "20261203.9".into();
         run.status = "inProgress".into();
         run.result = String::new();
+        run.requested_by = "Alex Morgan".into();
         snapshot.runs = vec![run.clone()];
         assert!(state.apply(Msg::Snapshot(Box::new(snapshot))));
         assert!(state.notification_log.is_empty());
@@ -54347,72 +54244,6 @@ stages:
     }
 
     #[test]
-    fn inspector_evidence_hint_opens_the_run_on_evidence_without_a_fetch() {
-        let mut state = State::init();
-        crate::fixtures::pipelines_inspector_evidence(&mut state);
-        let run = state
-            .pipeline_preview
-            .as_ref()
-            .and_then(|preview| preview.detail.as_ref())
-            .map(|detail| detail.run.clone())
-            .expect("previewed run");
-        state.open_pipeline_run_evidence(&run);
-        assert_eq!(state.run_detail_tab, RunDetailTab::Evidence);
-        assert!(
-            state
-                .run_view
-                .as_ref()
-                .and_then(|view| view.detail.as_ref())
-                .is_some_and(|detail| detail.has_pending_approvals()),
-            "the preview's evidence is reused immediately"
-        );
-        assert!(
-            !state
-                .run_view
-                .as_ref()
-                .is_some_and(|view| view.loading || view.error.is_some())
-        );
-        assert!(state.shared.drain().is_empty());
-    }
-
-    #[test]
-    fn inspector_failure_hint_opens_the_run_on_timeline_with_the_inline_log_without_a_fetch() {
-        let mut state = State::init();
-        crate::fixtures::pipelines_overview(&mut state);
-        let run = state
-            .pipeline_preview
-            .as_ref()
-            .and_then(|preview| preview.detail.as_ref())
-            .map(|detail| detail.run.clone())
-            .expect("previewed run");
-        state.open_pipeline_run_log(&run);
-        assert_eq!(state.run_detail_tab, RunDetailTab::Timeline);
-        assert_eq!(state.run_detail_tab.slug(), "timeline");
-        assert!(
-            state
-                .run_view
-                .as_ref()
-                .and_then(|view| view.detail.as_ref())
-                .is_some_and(|detail| detail.run.id == 3120),
-            "the preview's detail is reused immediately"
-        );
-        assert!(
-            state
-                .run_view
-                .as_ref()
-                .and_then(|view| view.log.as_ref())
-                .is_some_and(|log| !log.lines.is_empty()),
-            "the preview's failed log is already selected"
-        );
-        assert!(
-            !state
-                .run_view
-                .as_ref()
-                .is_some_and(|view| view.loading || view.error.is_some())
-        );
-        assert!(state.shared.drain().is_empty());
-    }
-    #[test]
     fn a_fresh_terminal_run_detail_reopens_without_a_fetch() {
         let mut state = State::init();
         state.backend = None;
@@ -54509,47 +54340,6 @@ stages:
                 .is_some_and(|error| error.contains("No Azure DevOps provider")),
             "a cached detail older than five minutes still fetches"
         );
-    }
-    #[test]
-    fn opening_a_fresh_terminal_preview_with_tab_reuses_it_without_a_fetch() {
-        let mut state = State::init();
-        state.backend = None;
-        let detail = detail_run("completed", "failed", Vec::new());
-        let run = detail.run.clone();
-        let key = run.key();
-        state.pipeline_preview = Some(RunPreview {
-            key,
-            detail: Some(detail),
-            log: Some(RunLog::new(
-                "6".into(),
-                vec!["done".into()],
-                false,
-                None,
-                true,
-            )),
-            loading: false,
-            error: None,
-            request: 1,
-            ..RunPreview::default()
-        });
-
-        state.open_pipeline_run_evidence(&run);
-
-        let view = state.run_view.as_ref().expect("run view");
-        assert_eq!(state.run_detail_tab, RunDetailTab::Evidence);
-        assert!(view.detail.is_some());
-        assert!(!view.loading);
-        assert!(view.error.is_none());
-        assert!(view.log.is_some());
-        assert!(
-            state
-                .run_view
-                .as_ref()
-                .and_then(|view| view.detail.as_ref())
-                .is_some_and(|detail| state.run_detail_usable(detail)),
-            "the fresh terminal preview detail is reused"
-        );
-        assert!(state.shared.drain().is_empty());
     }
     #[test]
     fn run_timeline_and_log_prefs_restore_with_bounds_and_persist() {

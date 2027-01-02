@@ -39,9 +39,9 @@ use crate::state::{
     PrGroup, PrInboxAbandoned, PrInlineImageState, PrSort, PrTab, PrUpdatesState, PrView,
     ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
     RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState, RepoTagState,
-    ReviewerGroupEntry, RunLog, RunPreview, RunView, Screen, SettingsCategory, SetupRepoGroup,
-    SetupStep, State, SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase,
-    WelcomeState, group_members_key,
+    ReviewerGroupEntry, RunLog, RunView, Screen, SettingsCategory, SetupRepoGroup, SetupStep,
+    State, SyncState, ThemeChoice, TriggerForm, TriggerParameter, UpdatePhase, WelcomeState,
+    group_members_key,
 };
 use crate::updater;
 
@@ -1073,7 +1073,6 @@ fn install(s: &mut State) {
     s.confirm_remove_org = None;
     s.shortcuts_open = false;
     s.attention_open = false;
-    s.pipeline_preview = None;
     s.toast = None;
     s.next_auto_refresh = None;
     s.scheme_applied = false;
@@ -1294,74 +1293,6 @@ fn failed_run_detail() -> RunDetail {
     }
 }
 
-fn succeeded_run_detail() -> RunDetail {
-    let run = runs()
-        .into_iter()
-        .find(|r| r.id == 551)
-        .expect("fixture run");
-    let mut records = vec![
-        record(
-            "1",
-            None,
-            "Stage",
-            "Build",
-            "completed",
-            "succeeded",
-            0,
-            0.0,
-        ),
-        record(
-            "2",
-            Some("1"),
-            "Job",
-            "Agent job 1",
-            "completed",
-            "succeeded",
-            25,
-            1.0,
-        ),
-        record("3", None, "Stage", "Test", "completed", "succeeded", 0, 2.0),
-        record(
-            "4",
-            Some("3"),
-            "Job",
-            "Agent job 2",
-            "completed",
-            "succeeded",
-            26,
-            3.0,
-        ),
-        record(
-            "5",
-            None,
-            "Stage",
-            "Deploy",
-            "completed",
-            "succeeded",
-            0,
-            4.0,
-        ),
-        record(
-            "6",
-            Some("5"),
-            "Job",
-            "Agent job 3",
-            "completed",
-            "succeeded",
-            27,
-            5.0,
-        ),
-    ];
-    assign_timeline_times(&mut records);
-    RunDetail {
-        run,
-        records: order_timeline(records),
-        fetched_at: ago(30),
-        error: None,
-        ..RunDetail::default()
-    }
-}
-
 const EVIDENCE_APPROVAL_ID: &str = "a5f4b1c2-6d3e-4f70-9a8b-1c2d3e4f5a6b";
 
 fn evidence_run_detail() -> RunDetail {
@@ -1485,106 +1416,6 @@ pub fn pipelines_approval_confirm(s: &mut State) {
     if let (Some(approval), Some(run)) = (approval, run) {
         s.request_run_approval(&approval, crate::model::ApprovalDecision::Approve, &run);
     }
-}
-
-/// Overview inspector previewing the failed run with approvals and test evidence.
-pub fn pipelines_inspector_evidence(s: &mut State) {
-    install(s);
-    s.screen = Screen::Pipelines;
-    s.pipeline_inspector_open = true;
-    let detail = evidence_run_detail();
-    let key = detail.run.key();
-    s.selected_pipeline = Some("https://dev.azure.com/contoso|Platform|102".into());
-    s.selected_pipeline_run = Some(key.clone());
-    s.pipeline_preview = Some(crate::state::RunPreview {
-        key,
-        detail: Some(detail),
-        log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
-        loading: false,
-        error: None,
-        request: 1,
-        ..crate::state::RunPreview::default()
-    });
-}
-
-/// Inspector approval confirmation opened from the pending approval block.
-pub fn pipelines_inspector_approval_confirm(s: &mut State) {
-    pipelines_inspector_evidence(s);
-    let approval = s
-        .pipeline_preview
-        .as_ref()
-        .and_then(|preview| preview.detail.as_ref())
-        .and_then(|detail| detail.approvals.first())
-        .cloned();
-    let run = s
-        .pipeline_preview
-        .as_ref()
-        .and_then(|preview| preview.detail.as_ref())
-        .map(|detail| detail.run.clone());
-    if let (Some(approval), Some(run)) = (approval, run) {
-        s.request_run_approval(&approval, crate::model::ApprovalDecision::Approve, &run);
-    }
-}
-
-/// Inspector briefing with both disclosures expanded for layout and scroll checks.
-pub fn pipelines_inspector_expanded(s: &mut State) {
-    pipelines_inspector_evidence(s);
-    s.pipeline_inspector_details_open = true;
-    s.pipeline_inspector_parameters_open = true;
-}
-
-/// Overview inspector previewing a running run with live progress and Cancel.
-pub fn pipelines_inspector_running(s: &mut State) {
-    install(s);
-    s.screen = Screen::Pipelines;
-    s.pipeline_inspector_open = true;
-    let detail = running_run_detail();
-    let key = detail.run.key();
-    s.selected_pipeline = Some("https://dev.azure.com/contoso|Platform|101".into());
-    s.selected_pipeline_run = Some(key.clone());
-    s.pipeline_preview = Some(crate::state::RunPreview {
-        key,
-        detail: Some(detail),
-        loading: false,
-        error: None,
-        request: 1,
-        ..crate::state::RunPreview::default()
-    });
-}
-
-/// Overview inspector previewing a healthy succeeded run with no attention block.
-pub fn pipelines_inspector_succeeded(s: &mut State) {
-    install(s);
-    s.screen = Screen::Pipelines;
-    s.pipeline_inspector_open = true;
-    let detail = succeeded_run_detail();
-    let key = detail.run.key();
-    s.selected_pipeline = Some("https://dev.azure.com/contoso|Web|201".into());
-    s.selected_pipeline_run = Some(key.clone());
-    s.pipeline_preview = Some(crate::state::RunPreview {
-        key,
-        detail: Some(detail),
-        loading: false,
-        error: None,
-        request: 1,
-        ..crate::state::RunPreview::default()
-    });
-}
-
-/// Overview inspector in its single quiet loading skeleton state.
-pub fn pipelines_inspector_loading(s: &mut State) {
-    install(s);
-    s.screen = Screen::Pipelines;
-    s.pipeline_inspector_open = true;
-    let key = format!("{CONTOSO}|Platform|3120");
-    s.selected_pipeline = Some(format!("{CONTOSO}|Platform|102"));
-    s.selected_pipeline_run = Some(key.clone());
-    s.pipeline_preview = Some(crate::state::RunPreview {
-        key,
-        loading: true,
-        request: 1,
-        ..crate::state::RunPreview::default()
-    });
 }
 
 /// Give fixture timeline records realistic staggered start/finish times so duration bars and
@@ -3483,7 +3314,7 @@ pub fn repository_branches(s: &mut State) {
     let Some(repo) = s.selected_repo_ref().cloned() else {
         return;
     };
-    let names = vec![
+    let raw_names = vec![
         "main".to_string(),
         "feature/catalog-cache".to_string(),
         "fix/price-rounding".to_string(),
@@ -3492,8 +3323,21 @@ pub fn repository_branches(s: &mut State) {
         "user/trojan/ado-links".to_string(),
         "user/mara/availability-refactor-with-a-very-long-branch-name".to_string(),
     ];
+    let names = vec![
+        "main".to_string(),
+        "release/2.4".to_string(),
+        "feature/catalog-cache".to_string(),
+        "fix/price-rounding".to_string(),
+        "spike/search".to_string(),
+        "user/mara/availability-refactor-with-a-very-long-branch-name".to_string(),
+        "user/trojan/ado-links".to_string(),
+    ];
+    let protected: std::collections::HashSet<String> =
+        ["main".to_string(), "release/2.4".to_string()]
+            .into_iter()
+            .collect();
     let mut stats = std::collections::HashMap::new();
-    for (index, name) in names.iter().enumerate() {
+    for (index, name) in raw_names.iter().enumerate() {
         stats.insert(
             name.clone(),
             BranchStats {
@@ -3557,7 +3401,7 @@ pub fn repository_branches(s: &mut State) {
     let branch_shorts: [&str; 7] = [
         "9f2c4e1a", "4c1d9a2e", "6b0e8f4a", "a1b2c3d4", "d4c3b2a1", "0f1e2d3c", "55667788",
     ];
-    let commits = names
+    let commits = raw_names
         .iter()
         .zip(branch_shorts)
         .map(|(name, short)| (name.clone(), full_id(short)))
@@ -3565,11 +3409,9 @@ pub fn repository_branches(s: &mut State) {
     s.repo_branches.insert(
         crate::state::branch_key(&repo.org_url, &repo.project, &repo.name),
         BranchState {
-            branches: names.clone(),
+            branches: raw_names,
             commits,
-            protected: ["main".to_string(), "release/2.4".to_string()]
-                .into_iter()
-                .collect(),
+            protected: protected.clone(),
             policy_scopes: fixture_branch_scopes(&repo.id, "main", &repo.name),
             protection_loaded: true,
             loading: false,
@@ -3587,6 +3429,8 @@ pub fn repository_branches(s: &mut State) {
     let state = RepoBranchesState {
         tab: RepoBranchesTab::Branches,
         branches: names,
+        protected,
+        protection_loaded: true,
         tags,
         loaded: true,
         tags_loaded: true,
@@ -3695,6 +3539,17 @@ pub fn sidebar_reordered(s: &mut State) {
 pub fn repository_prs(s: &mut State) {
     repositories(s);
     s.repo_mode = RepoMode::PullRequests;
+    if let Some(repo) = repos().into_iter().find(|repo| repo.name == "Catalog") {
+        s.repo_pr_history = RepoPrHistory {
+            scope: repo.key(),
+            open: RepoPrHistoryTrack {
+                loaded: true,
+                page: 1,
+                ..RepoPrHistoryTrack::default()
+            },
+            ..RepoPrHistory::default()
+        };
+    }
     if let Some(pr) = catalog_pr() {
         s.selected_pr = Some(pr.key());
         s.pr_detail = Some(PrDetail {
@@ -3759,6 +3614,11 @@ pub fn repository_prs_history(s: &mut State) {
         .collect::<Vec<_>>();
     s.repo_pr_history = RepoPrHistory {
         scope: repo.key(),
+        open: RepoPrHistoryTrack {
+            loaded: true,
+            page: 1,
+            ..RepoPrHistoryTrack::default()
+        },
         merged: RepoPrHistoryTrack {
             rows: older_merged,
             loaded: true,
@@ -3773,7 +3633,6 @@ pub fn repository_prs_history(s: &mut State) {
             page: 1,
             ..RepoPrHistoryTrack::default()
         },
-        ..RepoPrHistory::default()
     };
     // The history scene is a queue view; a selected PR would hide the queue at compact widths.
     close_pr_fixture(s);
@@ -4001,18 +3860,20 @@ pub fn pull_requests_saved_views_light(s: &mut State) {
     s.theme = ThemeChoice::Light;
 }
 
-/// The saved-view inbox with one chip's management menu open. Opening the menu never applies the
-/// view, so the active chip stays "All open by project" while the menu shows Anchored below its
-/// own chip.
-pub fn pull_requests_saved_view_menu(s: &mut State) {
+/// The saved-view inbox with the Views management panel open: saving the current filters, the
+/// saved list with rename/update/reorder/delete actions, and one row's inline rename editor.
+/// Nothing is applied or persisted, so the active chip stays "All open by project".
+pub fn pull_requests_saved_views_panel(s: &mut State) {
     pull_requests_saved_views(s);
-    s.open_pr_preset_menu(2);
+    s.open_pr_presets();
+    s.pr_preset_name = rune::TextEdit::new("Platform review queue");
+    s.begin_pr_preset_rename(2);
 }
 
-/// The saved-view inbox with the inline rename editor open on one chip.
-pub fn pull_requests_saved_view_rename(s: &mut State) {
-    pull_requests_saved_views(s);
-    s.begin_pr_preset_rename(2);
+/// The Views management panel in the light theme.
+pub fn pull_requests_saved_views_panel_light(s: &mut State) {
+    pull_requests_saved_views_panel(s);
+    s.theme = ThemeChoice::Light;
 }
 
 /// The always-visible filter strip with active filters, a search query and a matching saved view
@@ -4174,23 +4035,10 @@ pub fn pipelines(s: &mut State) {
     });
 }
 
-/// Wide three-pane overview with a previewed failed run so the inspector exercise failure hints.
+/// Wide overview with the tree and the run list, with no run detail open.
 pub fn pipelines_overview(s: &mut State) {
     install(s);
     s.screen = Screen::Pipelines;
-    let detail = failed_run_detail();
-    let key = detail.run.key();
-    s.selected_pipeline = Some("https://dev.azure.com/contoso|Platform|102".into());
-    s.selected_pipeline_run = Some(key.clone());
-    s.pipeline_preview = Some(crate::state::RunPreview {
-        key,
-        detail: Some(detail),
-        log: Some(RunLog::new("6".into(), log_lines(), false, None, true)),
-        loading: false,
-        error: None,
-        request: 1,
-        ..crate::state::RunPreview::default()
-    });
 }
 
 pub fn pipelines_overview_light(s: &mut State) {
@@ -4259,7 +4107,7 @@ pub fn pipelines_filters_open(s: &mut State) {
     s.pipeline_filters_open = true;
 }
 
-/// The pipeline definition surface opened from the tree leaf, inspector or favourite.
+/// The pipeline definition surface opened from the tree leaf or a favourite.
 pub fn pipelines_detail(s: &mut State) {
     install(s);
     s.screen = Screen::Pipelines;
@@ -6589,21 +6437,104 @@ pub fn attention(s: &mut State) {
                         reviewer.vote = 10;
                     }
                 }
+                31893 => pr.updated = ago(1),
                 _ => {}
             }
         }
     }
-    // One cached run detail carries a pending approval so the popover shows that group too.
-    let detail = evidence_run_detail();
+    // Follow Marta's PR so its failed check and updated activity belong to the signed-in user's
+    // attention even though someone else authored it.
+    s.followed_prs.clear();
+    if let Some(pr) = s
+        .snapshots
+        .values()
+        .flat_map(|snapshot| snapshot.prs_open.iter())
+        .find(|pr| pr.id == 31915)
+        .cloned()
+    {
+        s.followed_prs.insert(pr.key());
+    }
+    // A failed check on the signed-in user's own PR. The Marta-owned PR 31915 also carries a
+    // failed check and is followed; unfollowed other users' PRs must stay out.
+    if let Some(pr) = s.all_open_prs().into_iter().find(|pr| pr.id == 31931) {
+        let checks = s.pr_checks.entry(pr.key()).or_default();
+        if !checks
+            .iter()
+            .any(|policy| policy.evaluation_id == "eval-gateway-failed")
+        {
+            checks.push(evaluated_policy(
+                "Build: Gateway API",
+                "rejected",
+                "Build",
+                "eval-gateway-failed",
+                Some(3121),
+            ));
+        }
+    }
+    // A failed run requested by the signed-in user alongside the other users' failing runs.
+    let platform_key = Snapshot::key(CONTOSO, "Platform");
+    if let Some(snapshot) = s.snapshots.get_mut(&platform_key)
+        && !snapshot.runs.iter().any(|run| run.id == 3121)
+    {
+        snapshot.runs.push(run(
+            "Platform",
+            102,
+            "Gateway API",
+            3121,
+            "20261129.12",
+            "completed",
+            "failed",
+            20,
+            Some(2),
+            "fix/PROJ-41053-gateway-retry",
+            "GatewayApi",
+            "Alex Morgan",
+        ));
+    }
+    // One cached run detail carries the signed-in user's pending approval and another person's
+    // pending approval; only the user's own approval belongs in the popover.
+    let mut detail = evidence_run_detail();
+    if !detail
+        .approvals
+        .iter()
+        .any(|approval| approval.id == "other-approval")
+    {
+        detail.approvals.push(crate::model::PipelineApproval {
+            id: "other-approval".into(),
+            status: "pending".into(),
+            instructions: "Approve the staging deployment.".into(),
+            created_on: ago(20),
+            last_modified_on: ago(15),
+            execution_order: "anyOrder".into(),
+            min_required_approvers: 1,
+            steps: vec![crate::model::ApprovalStep {
+                assigned_approver: crate::model::ApprovalIdentity {
+                    id: "id-sam".into(),
+                    display_name: "Sam Okafor".into(),
+                    unique_name: "sam.okafor@contoso.com".into(),
+                },
+                status: "pending".into(),
+                ..crate::model::ApprovalStep::default()
+            }],
+            ..crate::model::PipelineApproval::default()
+        });
+    }
     let key = detail.run.key();
-    s.pipeline_preview = Some(RunPreview {
+    s.run_view = Some(RunView {
         key,
         detail: Some(detail),
         loading: false,
-        ..RunPreview::default()
+        ..RunView::default()
     });
     s.screen = Screen::Dashboard;
     s.attention_open = true;
+}
+
+/// The Attention popover when the signed-in user is unknown: ownership cannot be determined, so
+/// no loaded items are shown as the user's own.
+pub fn attention_unknown(s: &mut State) {
+    attention(s);
+    s.env.user = None;
 }
 
 /// The Attention popover when every actionable group is clear: no unread PRs, no failed checks,
@@ -6628,7 +6559,6 @@ pub fn attention_clear(s: &mut State) {
         }
     }
     s.run_view = None;
-    s.pipeline_preview = None;
     s.screen = Screen::Dashboard;
     s.attention_open = true;
 }
