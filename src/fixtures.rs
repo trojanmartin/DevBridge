@@ -6353,37 +6353,6 @@ pub fn pr_detail(s: &mut State) {
 /// PR detail with the Review details sheet open on a resolved reviewer group (including the
 /// signed-in user), a second group still loading its members, and an individual approved
 /// reviewer. The Reviewers card keeps its concise group summaries behind the sheet.
-/// The active PR overview with the checks & review blocker summary showing a failed blocking
-/// check, its run/re-run actions and the waiting required reviewer.
-pub fn pr_blockers(s: &mut State) {
-    pr_detail(s);
-    s.pr_tab = PrTab::Overview;
-    s.pr_description_open = true;
-}
-
-/// The active PR overview with every reported check and reviewer approval green, showing the
-/// healthy readiness summary.
-pub fn pr_blockers_healthy(s: &mut State) {
-    pr_detail(s);
-    s.pr_tab = PrTab::Overview;
-    if let Some(detail) = s.pr_detail.as_mut() {
-        for policy in &mut detail.policies {
-            policy.status = "approved".into();
-        }
-    }
-    for snapshot in s.snapshots.values_mut() {
-        for pr in snapshot.prs_open.iter_mut() {
-            if pr.id == 31_915 {
-                for reviewer in &mut pr.reviewers {
-                    reviewer.vote = 10;
-                    reviewer.is_reapprove = false;
-                }
-            }
-        }
-    }
-    s.pr_tab = PrTab::Overview;
-}
-
 pub fn pr_detail_reviewer_groups(s: &mut State) {
     pr_detail(s);
     s.group_members.insert(
