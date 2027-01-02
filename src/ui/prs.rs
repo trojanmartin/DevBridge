@@ -28,7 +28,6 @@ const PR_FILTER_ALL: &str = "__all__";
 
 /// Column geometry shared by the wide inbox header, rows and their sticky offset.
 const PR_TABLE_HEADER_H: f32 = 30.0;
-const PR_SELECT_COLUMN_W: f32 = 22.0;
 const PR_REVIEW_COLUMN_W: f32 = 104.0;
 const PR_READINESS_COLUMN_W: f32 = 164.0;
 const PR_ROW_ACTIONS_W: f32 = 188.0;
@@ -37,12 +36,6 @@ const PR_ROW_ACTIONS_COMPACT_W: f32 = 212.0;
 const PR_ROW_PRIMARY_SLOT_W: f32 = 100.0;
 const PR_ROW_ACTION_SLOT_W: f32 = 24.0;
 const PR_UPDATED_COLUMN_W: f32 = 70.0;
-/// Opening more than this many selected PRs in the browser asks for an explicit count
-/// confirmation instead of launching a large batch of tabs on the first press.
-const PR_BULK_OPEN_CONFIRM_THRESHOLD: usize = 3;
-/// First-frame height estimate for the sticky bulk bar before its layout is measured, used as
-/// the sticky offset for group headers under it.
-const PR_BULK_BAR_FALLBACK_H: f32 = 44.0;
 
 /// Below this PR detail card width the Overview comments header switches to compact, count-free
 /// filter labels and splits its controls across rows so the Comment action stays inside the card.
@@ -108,11 +101,6 @@ pub(crate) fn pr_row_key(pr: &PullRequest) -> String {
     format!("pr-{}-{}-{}", pr.org_url, pr.project, pr.id)
 }
 
-/// The stable key of one inbox row's bulk-selection checkbox, scoped by org, project and PR id.
-pub(crate) fn pr_row_select_key(pr: &PullRequest) -> String {
-    format!("pr-row-select-{}-{}-{}", pr.org_url, pr.project, pr.id)
-}
-
 /// Select the previous pull request in the visible list, clamping at the top. With no
 /// cursor this starts at the bottom. Returns whether a PR list was on screen.
 pub(crate) fn pr_prev(s: &mut State) -> bool {
@@ -174,11 +162,7 @@ fn focused_pr(s: &State, focused: Option<&str>) -> Option<PullRequest> {
         {
             return Some(pr);
         }
-        // A row's own checkbox is a focusable control inside the row, not a row key. Keep the
-        // cursor row as the J/K/A target while the checkbox owns focus.
-        if !focused.starts_with("pr-row-select-") {
-            return None;
-        }
+        return None;
     }
     s.pr_cursor
         .as_ref()
@@ -1656,12 +1640,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .as_ref()
         .and_then(|key| prs.iter().find(|pr| &pr.key() == key))
         .copied();
-    let selected_rows: Vec<&PullRequest> = prs
-        .iter()
-        .copied()
-        .filter(|pr| s.pr_row_selected(pr))
-        .collect();
-    let selected_visible = selected_rows.len();
     let (unread_new, unread_updated) = s.pr_activity_counts();
 
     let total =
@@ -2031,27 +2009,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         return page;
     }
 
-    let all_visible_selected = !prs.is_empty() && selected_visible == prs.len();
-    let some_visible_selected = selected_visible > 0 && !all_visible_selected;
-    let select_all = pr_select_checkbox(
-        k,
-        all_visible_selected,
-        some_visible_selected,
-        "pr-select-all",
-        if all_visible_selected {
-            "Clear selection for visible pull requests"
-        } else {
-            "Select all visible pull requests"
-        },
-        if prs.is_empty() {
-            "No visible pull requests to select"
-        } else if all_visible_selected {
-            "Clear the selection for every visible pull request"
-        } else {
-            "Select every visible pull request"
-        },
-        |s: &mut State| s.toggle_pr_select_all_visible(),
-    );
     let header_h = s.density.row_h(PR_TABLE_HEADER_H, 26.0);
     let mut header = row()
         .key("pr-table-header")
@@ -2062,7 +2019,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .center_y()
         .sticky_top(0.0)
         .fill(k.c.bg_base)
-        .child(row().w(PR_SELECT_COLUMN_W).center().child(select_all))
         .child(
             text("Pull request")
                 .font(k.ty.small_medium)
@@ -2093,19 +2049,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             .child(el().w(13.0).h(13.0));
     }
 
-    let bulk_bar =
-        (selected.is_none() && selected_visible > 0).then(|| pr_bulk_bar(s, k, &selected_rows));
-    let bulk_offset = if bulk_bar.is_some() {
-        let measured = rune::memo::layout("pr-bulk-bar")
-            .map(|rect| rect[3])
-            .filter(|height| height.is_finite() && *height > 0.0)
-            .unwrap_or(PR_BULK_BAR_FALLBACK_H);
-        header_h + measured
-    } else {
-        header_h
-    };
-    // The header select-all is outside the roving list focus group, so initial focus and Up/Down
-    // still land on the first PR row while the checkbox remains a normal Tab stop.
     let mut rows = focus_list(col().w_full().min_w(0.0), "Pull requests").key("pr-inbox-list");
     let group_key = |pr: &PullRequest| match s.pr_group {
         PrGroup::Project => format!("{}|{}", pr.org_url, pr.project),
@@ -2117,13 +2060,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         let key = group_key(pr);
         if s.pr_group != PrGroup::None && current_group.as_deref() != Some(key.as_str()) {
             rows = rows.child(pr_group_header(
-                k,
-                s.density,
-                pr,
-                s.pr_group,
-                &key,
-                compact,
-                bulk_offset,
+                k, s.density, pr, s.pr_group, &key, compact, header_h,
             ));
             current_group = Some(key);
         }
@@ -2144,10 +2081,7 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
     if selected.is_none() && s.pr_view == PrView::Abandoned {
         rows = rows.child(pr_inbox_abandoned_footer(s, k));
     }
-    let mut list_card = card(k).key("pr-inbox-list-card").w_full().child(header);
-    if let Some(bulk_bar) = bulk_bar {
-        list_card = list_card.child(bulk_bar);
-    }
+    let list_card = card(k).key("pr-inbox-list-card").w_full().child(header);
     let list = list_card.child(rows);
     let list = highlight_filter_matches(list, k, &[s.search.text.as_str()], "filter-hit-pr-inbox");
 
@@ -2174,332 +2108,6 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
                 .child(text("A approve").font(k.ty.small).color(k.c.text_faint)),
         )
     }
-}
-
-/// A 22pt hit target around the inbox's 17pt checkbox. Supports checked, mixed (header
-/// select-all with a partial selection) and unchecked states with checkbox accessibility,
-/// keyboard activation and a visible focus ring.
-fn pr_select_checkbox(
-    k: &Kit,
-    checked: bool,
-    mixed: bool,
-    key: impl Into<String>,
-    label: impl Into<String>,
-    help: impl Into<String>,
-    on_press: impl Fn(&mut State) + 'static,
-) -> El {
-    let key = key.into();
-    let box_el = if mixed {
-        el().size(17.0, 17.0)
-            .radius(5.0)
-            .center()
-            .border(1.0, k.c.border_active)
-            .fill(k.c.bg_accent)
-            .child(el().w(9.0).h(2.0).radius(1.0).fill(k.c.text_contrast))
-    } else {
-        checkbox(k, checked)
-    };
-    let action: Rc<dyn Fn(&mut State)> = Rc::new(on_press);
-    let press_action = action.clone();
-    let mut target = k
-        .interactive(
-            row()
-                .size(22.0, 22.0)
-                .center()
-                .radius(5.0)
-                .hover(k.c.hover)
-                .child(box_el),
-        )
-        .key(key)
-        .role("checkbox")
-        .label(label)
-        .help(help)
-        .focusable(true)
-        .focus_fill(k.c.hover)
-        .focus_ring(2.0, -1.0, k.c.border_focus)
-        .on_press(move |s: &mut State| press_action(s));
-    target = if mixed {
-        target.checked_mixed()
-    } else {
-        target.checked(checked)
-    };
-    target.on_key(
-        move |s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ") {
-                action(s);
-                true
-            } else {
-                false
-            }
-        },
-    )
-}
-
-/// The contextual bulk action bar above the inbox list. It appears only while at least one
-/// visible row is selected, shows the accurate selected count, and offers only safe app-local or
-/// explicit browser actions: Clear, Mark read/unread, Copy links and Open in browser. No remote
-/// write is started without its own confirmation flow.
-fn pr_bulk_bar(s: &State, k: &Kit, selected: &[&PullRequest]) -> El {
-    let count = selected.len();
-    let models = s.selected_pr_models();
-    let (any_unread, any_seen) = s.pr_selection_readiness(&models);
-    let link_count = selected
-        .iter()
-        .filter(|pr| !pr.web_url.trim().is_empty())
-        .count();
-    let busy = s.pr_bulk_copy_busy;
-    let actions_disabled = busy;
-
-    let clear = {
-        let mut action = k.interactive(
-            row()
-                .h(24.0)
-                .px(6.0)
-                .center()
-                .radius(k.radius.sm)
-                .hover(k.c.hover)
-                .child(text("Clear").font(k.ty.small_medium).color(k.c.text_muted)),
-        );
-        action = action
-            .key("pr-bulk-clear")
-            .role("button")
-            .label("Clear bulk selection")
-            .help("Clear the selected pull requests")
-            .focusable(true)
-            .focus_fill(k.c.hover)
-            .focus_ring(2.0, -1.0, k.c.border_focus)
-            .on_press(|s: &mut State| s.clear_pr_selection())
-            .on_key(|s: &mut State, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-                if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(t) if t == " ") {
-                    s.clear_pr_selection();
-                    true
-                } else {
-                    false
-                }
-            });
-        action
-    };
-    let mark_read = Button::new("Mark read")
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .icon(&icons::CHECK)
-        .help("Mark the selected pull requests read")
-        .disabled(actions_disabled || !any_unread)
-        .on_press(|s: &mut State| {
-            let prs = s.selected_pr_models();
-            s.mark_prs_read(&prs);
-            s.pr_selection_changed();
-        })
-        .build(k)
-        .key("pr-bulk-mark-read");
-    let mark_unread = Button::new("Mark unread")
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .icon(&icons::BELL)
-        .help("Mark the selected pull requests unread")
-        .disabled(actions_disabled || !any_seen)
-        .on_press(|s: &mut State| {
-            let prs = s.selected_pr_models();
-            s.mark_prs_unread(&prs);
-            s.pr_selection_changed();
-        })
-        .build(k)
-        .key("pr-bulk-mark-unread");
-    let copy_links = Button::new(if busy { "Copying…" } else { "Copy links" })
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .icon(&icons::LINK)
-        .help(if link_count == 1 {
-            "Copy the selected pull request's Azure DevOps link"
-        } else {
-            "Copy the selected pull requests' Azure DevOps links"
-        })
-        .disabled(actions_disabled || link_count == 0)
-        .on_press(|s: &mut State, tx: &mut rune::Tx| {
-            let prs = s.selected_pr_models();
-            s.copy_pr_bulk_links(&prs, tx);
-        })
-        .build(k)
-        .key("pr-bulk-copy-links");
-    let open_browser = Button::new("Open in browser")
-        .variant(ButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .icon(&icons::EXTERNAL)
-        .help(if link_count == 1 {
-            "Open the selected pull request in Azure DevOps in the default browser".to_string()
-        } else if link_count > PR_BULK_OPEN_CONFIRM_THRESHOLD {
-            format!(
-                "Open the {} selected pull requests in Azure DevOps after confirming the count",
-                link_count
-            )
-        } else {
-            "Open the selected pull requests in Azure DevOps in the default browser".to_string()
-        })
-        .disabled(actions_disabled || link_count == 0)
-        .on_press(|s: &mut State, tx: &mut rune::Tx| {
-            let urls = pr_bulk_browser_urls(s);
-            if urls.is_empty() {
-                return;
-            }
-            if urls.len() > PR_BULK_OPEN_CONFIRM_THRESHOLD
-                && s.pr_bulk_open_confirm != Some(urls.len())
-            {
-                s.pr_bulk_error = None;
-                s.pr_bulk_open_confirm = Some(urls.len());
-                return;
-            }
-            perform_pr_bulk_open(s, tx);
-        })
-        .build(k)
-        .key("pr-bulk-open-browser");
-
-    let mut header = row().w_full().min_w(0.0).gap(8.0).center_y().flex_wrap();
-    if busy {
-        header = header.child(
-            Spinner::new()
-                .size(12.0)
-                .build(k)
-                .key("pr-bulk-busy")
-                .label("Copying selected pull request links"),
-        );
-    }
-    header = header
-        .child(
-            text(format!("{count} selected"))
-                .font(k.ty.small_medium)
-                .color(k.c.text_accent)
-                .key("pr-bulk-count"),
-        )
-        .child(clear)
-        .child(el().grow(1.0))
-        .child(mark_read)
-        .child(mark_unread)
-        .child(copy_links)
-        .child(open_browser);
-
-    let mut bar = col()
-        .key("pr-bulk-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(4.0)
-        .px(10.0)
-        .py(7.0)
-        .sticky_top(s.density.row_h(PR_TABLE_HEADER_H, 26.0))
-        .border_sides([0.0, 0.0, 1.0, 0.0], k.c.bg_accent.alpha(0.45))
-        // Opaque tint so scrolling rows and group headers never show through the stuck bar.
-        .fill(opaque_over(k.c.bg_base, k.c.bg_accent.alpha(0.12)))
-        .stuck_shadow(Shadow {
-            y: 1.0,
-            blur: 8.0,
-            spread: 0.0,
-            color: Color::BLACK.alpha(if k.dark { 0.28 } else { 0.10 }),
-            ..Shadow::default()
-        })
-        .child(header);
-    if let Some(confirm_count) = s.pr_bulk_open_confirm {
-        bar = bar.child(
-            row()
-                .key("pr-bulk-open-confirm")
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .center_y()
-                .flex_wrap()
-                .child(icon(&icons::EXTERNAL, 12.0).color(k.c.text_accent))
-                .child(
-                    text(format!(
-                        "Open {confirm_count} pull requests in Azure DevOps? This opens {confirm_count} browser tabs."
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_base)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .wrap()
-                    .key("pr-bulk-open-confirm-text"),
-                )
-                .child(
-                    Button::new(format!("Open {confirm_count} tabs"))
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .help(format!(
-                            "Open all {confirm_count} selected pull requests in the default browser"
-                        ))
-                        .disabled(busy || link_count == 0)
-                        .on_press(|s: &mut State, tx: &mut rune::Tx| perform_pr_bulk_open(s, tx))
-                        .build(k)
-                        .key("pr-bulk-open-confirm-yes"),
-                )
-                .child(
-                    Button::new("Cancel")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .help("Keep the selected pull requests and open no browser tabs")
-                        .on_press(|s: &mut State| s.pr_bulk_open_confirm = None)
-                        .build(k)
-                        .key("pr-bulk-open-cancel"),
-                ),
-        );
-    }
-    if let Some(error) = &s.pr_bulk_error {
-        bar = bar.child(
-            row()
-                .key("pr-bulk-error-row")
-                .w_full()
-                .min_w(0.0)
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::WARNING, 12.0).color(k.c.danger.fg))
-                .child(
-                    text(error.clone())
-                        .font(k.ty.small)
-                        .color(k.c.danger.fg)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap()
-                        .key("pr-bulk-error")
-                        .help(error.clone()),
-                )
-                .child(
-                    Button::new("Dismiss")
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .help("Dismiss this bulk-action error")
-                        .on_press(|s: &mut State| s.pr_bulk_error = None)
-                        .build(k)
-                        .key("pr-bulk-error-dismiss"),
-                ),
-        );
-    }
-    bar
-}
-
-fn pr_bulk_browser_urls(s: &State) -> Vec<String> {
-    s.selected_pr_models()
-        .into_iter()
-        .map(|pr| pr.web_url.trim().to_string())
-        .filter(|url| !url.is_empty())
-        .collect()
-}
-
-/// Open the selected PRs in the browser only after the caller has either stayed within the
-/// confirmation threshold or confirmed the explicit count shown in the bulk bar.
-fn perform_pr_bulk_open(s: &mut State, tx: &mut rune::Tx) {
-    let urls = pr_bulk_browser_urls(s);
-    if urls.is_empty() {
-        s.pr_bulk_open_confirm = None;
-        return;
-    }
-    s.pr_bulk_open_confirm = None;
-    s.pr_bulk_error = None;
-    for url in &urls {
-        open_external(tx, url);
-    }
-    let message = if urls.len() == 1 {
-        "Opened pull request in Azure DevOps".to_string()
-    } else {
-        format!("Opened {} pull requests in Azure DevOps", urls.len())
-    };
-    s.toast(message, false);
 }
 
 pub(crate) fn activity_tone(kind: PrActivityKind) -> Tone {
@@ -3379,30 +2987,6 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         .child(action_slot(PR_ROW_ACTION_SLOT_W, copy))
         .child(action_slot(PR_ROW_ACTION_SLOT_W, more));
 
-    let bulk_selected = s.pr_row_selected(pr);
-    let select_pr = pr.clone();
-    let select_focus_pr = pr.clone();
-    let select = pr_select_checkbox(
-        k,
-        bulk_selected,
-        false,
-        pr_row_select_key(pr),
-        if bulk_selected {
-            format!("Deselect pull request #{}", pr.id)
-        } else {
-            format!("Select pull request #{}", pr.id)
-        },
-        format!("#{} {}", pr.id, pr.title),
-        move |s: &mut State| {
-            s.set_pr_cursor(select_pr.key());
-            s.toggle_pr_selected(&select_pr);
-        },
-    )
-    .on_focus_change(move |s: &mut State, focused: bool, _: &mut rune::Tx| {
-        if focused && s.screen == Screen::PullRequests && s.selected_pr.is_none() {
-            s.set_pr_cursor(select_focus_pr.key());
-        }
-    });
     let mut row = row()
         .w_full()
         .min_h(s.density.interactive_row(
@@ -3416,12 +3000,11 @@ fn pr_row(s: &State, k: &Kit, pr: &PullRequest, selected: bool, compact: bool) -
         .hover_group()
         .hover_fill(k.c.layer_02)
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
-        .fill(if selected || cursor || bulk_selected {
+        .fill(if selected || cursor {
             selection_fill(k)
         } else {
             Color::TRANSPARENT
         })
-        .child(row().w(PR_SELECT_COLUMN_W).center().child(select))
         .child(state_marker)
         .child(info);
     if !compact {

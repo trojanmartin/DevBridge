@@ -1458,9 +1458,6 @@ pub(crate) fn page_search_field(
         .on_edit(|s: &mut State| {
             s.disarm_pr_inbox_auto_load();
             s.page_search_mut()
-        })
-        .on_input_change(|s: &mut State, _: &mut Tx| {
-            s.pr_selection_changed();
         });
     let clear = k
         .interactive(

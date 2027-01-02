@@ -383,20 +383,6 @@ impl Store {
         Ok(())
     }
 
-    /// Forget one row's seen fingerprint, used by bulk Mark unread.
-    pub fn delete_pr_seen_row(
-        &mut self,
-        org_url: &str,
-        project: &str,
-        pr_id: i64,
-    ) -> rusqlite::Result<()> {
-        self.conn.execute(
-            "DELETE FROM pr_seen WHERE org_url = ?1 AND project = ?2 AND pr_id = ?3",
-            params![org_url, project, pr_id],
-        )?;
-        Ok(())
-    }
-
     pub fn load_followed_prs(&self) -> rusqlite::Result<Vec<FollowedPr>> {
         let mut stmt = self.conn.prepare(
             "SELECT org_url, project, pr_id, followed_at FROM pr_followed ORDER BY followed_at DESC",

@@ -14,7 +14,7 @@ use super::shortcut_label;
 use crate::explorer::RepoRefKind;
 use crate::icons;
 use crate::model::Snapshot;
-use crate::state::{PaletteCommand, PaletteItem, State, branch_key};
+use crate::state::{PaletteCommand, PaletteFilter, PaletteItem, State, branch_key};
 
 pub const MAX_RESULTS: usize = 18;
 const MAX_PER_GROUP: usize = 12;
@@ -24,9 +24,11 @@ const ROW_HEIGHT: f32 = 44.0;
 const SECTION_HEIGHT: f32 = 30.0;
 const LIST_GAP: f32 = 2.0;
 const LIST_PADDING: f32 = 8.0;
-const LIST_MAX_HEIGHT: f32 = 430.0;
+const LIST_MAX_HEIGHT: f32 = 392.0;
 const PANEL_WIDTH: f32 = 620.0;
 const PANEL_MAX_HEIGHT: f32 = 560.0;
+const EMPTY_HEIGHT: f32 = 150.0;
+const FILTERED_EMPTY_HEIGHT: f32 = 186.0;
 
 static PALETTE_CHORD: LazyLock<rune::Chord> =
     LazyLock::new(|| rune::Chord::parse("mod+k").expect("valid chord"));
@@ -59,6 +61,17 @@ impl Group {
             Group::Pipelines => "Pipelines",
             Group::PipelineRuns => "Pipeline runs",
             Group::Refs => "Branches & tags",
+        }
+    }
+
+    fn in_filter(self, filter: PaletteFilter) -> bool {
+        match filter {
+            PaletteFilter::All => true,
+            PaletteFilter::PullRequests => self == Group::PullRequests,
+            PaletteFilter::Pipelines => matches!(self, Group::Pipelines | Group::PipelineRuns),
+            PaletteFilter::Repositories => self == Group::Repositories,
+            PaletteFilter::Branches => self == Group::Refs,
+            PaletteFilter::Commands => self == Group::Commands,
         }
     }
 }
@@ -97,8 +110,10 @@ pub struct Ranked {
 /// Search is case-insensitive, fuzzy (in-order subsequences) and multi-token across fields.
 pub fn ranked(s: &State) -> Ranked {
     let query = s.palette.text.trim().to_lowercase();
+    let filter = s.palette_filter;
     let collected: Vec<(Group, Vec<PaletteItem>)> = Group::ALL
         .into_iter()
+        .filter(|group| group.in_filter(filter))
         .map(|group| {
             let items = match group {
                 Group::Commands => commands(&query),
@@ -119,7 +134,7 @@ pub fn ranked(s: &State) -> Ranked {
             continue;
         }
         let group_total = items.len();
-        if query.is_empty() && group != Group::Commands {
+        if query.is_empty() && filter == PaletteFilter::All && group != Group::Commands {
             items.truncate(EMPTY_GROUP_LIMIT);
         } else if group != Group::Commands {
             items.truncate(MAX_PER_GROUP);
@@ -200,6 +215,7 @@ pub fn dismiss(s: &mut State, tx: &mut Tx) {
 /// The palette panel. It is a normal overlay: the page behind it stays exactly as it was.
 pub fn modal(s: &State, k: &Kit) -> El {
     let query = s.palette.text.trim();
+    let filter = s.palette_filter;
     let ranked = ranked(s);
     let sections = &ranked.sections;
     let item_count = ranked.visible;
@@ -224,12 +240,16 @@ pub fn modal(s: &State, k: &Kit) -> El {
     }
 
     let content_height = if item_count == 0 {
-        150.0
+        if filter == PaletteFilter::All {
+            EMPTY_HEIGHT
+        } else {
+            FILTERED_EMPTY_HEIGHT
+        }
     } else {
         palette_list_height(&child_heights)
     };
     let list_el = if item_count == 0 {
-        empty_state(k, query)
+        empty_state(k, query, filter)
     } else {
         el().key("palette-results")
             .w_full()
@@ -265,7 +285,10 @@ pub fn modal(s: &State, k: &Kit) -> El {
         .width(None)
         .height(52.0)
         .on_edit(|s: &mut State| &mut s.palette)
-        .on_change(|s: &mut State, _| s.palette_index = 0)
+        .on_change(|s: &mut State, tx: &mut Tx| {
+            s.palette_index = 0;
+            tx.scroll_to_y("palette-results", 0.0);
+        })
         .on_submit(|s: &mut State, tx: &mut Tx| execute_selected(s, tx))
         .build(k)
         .key("palette-input");
@@ -325,6 +348,7 @@ pub fn modal(s: &State, k: &Kit) -> El {
                 .child(search)
                 .child(key_hint(k, "esc")),
         )
+        .child(filter_row(k, filter))
         .child(list_el)
         .child(
             row()
@@ -363,6 +387,77 @@ pub fn modal(s: &State, k: &Kit) -> El {
                 .fill(Color::BLACK.alpha(0.52)),
         )
         .child(panel)
+}
+
+/// One row of result-type chips below the search field. Chips wrap instead of clipping when a
+/// larger text scale needs a second line.
+fn filter_row(k: &Kit, active: PaletteFilter) -> El {
+    let mut row_el = row()
+        .key("palette-filters")
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(6.0)
+        .wrap()
+        .role("group")
+        .label("Filter results by type");
+    for filter in PaletteFilter::ALL {
+        row_el = row_el.child(filter_chip(k, filter, filter == active));
+    }
+    row_el
+}
+
+fn filter_chip(k: &Kit, filter: PaletteFilter, selected: bool) -> El {
+    let label = filter.label();
+    let base = row()
+        .h(26.0)
+        .px(10.0)
+        .center()
+        .radius(13.0)
+        .border(
+            1.0,
+            if selected {
+                k.c.border_active
+            } else {
+                k.c.border_base
+            },
+        )
+        .fill(if selected {
+            k.c.bg_accent.alpha(0.14)
+        } else {
+            Color::TRANSPARENT
+        })
+        .child(text(label).font(k.ty.small_medium).color(if selected {
+            k.c.text_accent
+        } else {
+            k.c.text_muted
+        }));
+    k.interactive(base)
+        .key(format!("palette-filter-{}", filter.slug()))
+        .role("button")
+        .label(label)
+        .checked(selected)
+        .focusable(true)
+        .focus_ring(2.0, -2.0, k.c.border_focus)
+        .on_press(move |s: &mut State, tx: &mut Tx| {
+            activate_filter(s, filter, tx);
+            // Pointer users expect to keep typing or press Enter for the highlighted result.
+            tx.focus("palette-input", false);
+        })
+        .on_key(move |s: &mut State, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
+            {
+                activate_filter(s, filter, tx);
+                true
+            } else {
+                false
+            }
+        })
+}
+
+fn activate_filter(s: &mut State, filter: PaletteFilter, tx: &mut Tx) {
+    s.set_palette_filter(filter);
+    tx.scroll_to_y("palette-results", 0.0);
 }
 
 fn commands(query: &str) -> Vec<PaletteItem> {
@@ -409,9 +504,54 @@ fn repositories(s: &State, query: &str) -> Vec<PaletteItem> {
     items.into_iter().map(|(_, item)| item).collect()
 }
 
+/// A digits-only pull request query (with an optional leading `#`), normalized to its digits.
+/// Numeric queries search PR numbers only so digit fragments never match unrelated titles.
+fn pr_number_query(query: &str) -> Option<&str> {
+    let trimmed = query.trim();
+    let digits = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    (!digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())).then_some(digits)
+}
+
+/// Rank a PR number against a digits-only query: exact first, then prefix, substring, and a
+/// tightly bounded in-order digit subsequence. `None` means the PR number does not match.
+fn pr_number_score(id: i64, digits: &str) -> Option<u16> {
+    let id = id.to_string();
+    if id == digits {
+        return Some(0);
+    }
+    if id.starts_with(digits) {
+        return Some(1);
+    }
+    if id.contains(digits) {
+        return Some(2);
+    }
+    let want: Vec<char> = digits.chars().collect();
+    let mut next = 0;
+    let mut first = None;
+    let mut last = 0;
+    for (index, ch) in id.chars().enumerate() {
+        if next < want.len() && ch == want[next] {
+            first.get_or_insert(index);
+            last = index;
+            next += 1;
+            if next == want.len() {
+                break;
+            }
+        }
+    }
+    if next == want.len() {
+        let gap = last - first.unwrap_or(0) + 1 - want.len();
+        if gap <= 2 {
+            return Some(3 + gap as u16);
+        }
+    }
+    None
+}
+
 fn pull_requests(s: &State, query: &str) -> Vec<PaletteItem> {
     let mut seen = HashSet::new();
     let mut items: Vec<(u16, String, PaletteItem)> = Vec::new();
+    let number_query = pr_number_query(query);
     let mut push = |pr: &crate::model::PullRequest, items: &mut Vec<(u16, String, PaletteItem)>| {
         if !s.repo_allowed(&pr.org_url, &pr.project, &pr.repo) {
             return;
@@ -420,18 +560,24 @@ fn pull_requests(s: &State, query: &str) -> Vec<PaletteItem> {
             return;
         }
         let number = format!("#{}", pr.id);
-        let score = match_score(
-            &[
-                &pr.title,
-                &number,
-                &pr.repo,
-                &pr.author,
-                &pr.project,
-                &pr.org_name,
-                &pr.source,
-            ],
-            query,
-        );
+        let bare_number = pr.id.to_string();
+        let score = if let Some(digits) = number_query {
+            pr_number_score(pr.id, digits)
+        } else {
+            match_score(
+                &[
+                    &pr.title,
+                    &number,
+                    &bare_number,
+                    &pr.repo,
+                    &pr.author,
+                    &pr.project,
+                    &pr.org_name,
+                    &pr.source,
+                ],
+                query,
+            )
+        };
         if let Some(score) = score {
             items.push((
                 score,
@@ -1139,10 +1285,41 @@ fn palette_list_height(heights: &[f32]) -> f32 {
     height
 }
 
-fn empty_state(k: &Kit, query: &str) -> El {
+fn empty_state(k: &Kit, query: &str, filter: PaletteFilter) -> El {
+    if filter != PaletteFilter::All {
+        let title = if query.is_empty() {
+            format!("No {} to show", filter.empty_noun())
+        } else {
+            format!("No {} match “{query}”", filter.empty_noun())
+        };
+        let show_all = rune_kit::Button::new("Show all results")
+            .variant(rune_kit::ButtonVariant::Outline)
+            .control_size(rune_kit::ControlSize::Small)
+            .press_on_return(true)
+            .on_press(|s: &mut State, tx: &mut Tx| {
+                s.set_palette_filter(PaletteFilter::All);
+                tx.scroll_to_y("palette-results", 0.0);
+                tx.focus("palette-input", false);
+            })
+            .build(k)
+            .key("palette-show-all");
+        return el()
+            .key("palette-results")
+            .w_full()
+            .h(FILTERED_EMPTY_HEIGHT)
+            .center()
+            .child(
+                col()
+                    .items_center()
+                    .gap(8.0)
+                    .child(icon(&icons::SEARCH, 22.0).color(k.c.icon_faint))
+                    .child(text(title).font(k.ty.ui_medium).color(k.c.text_muted))
+                    .child(show_all),
+            );
+    }
     el().key("palette-results")
         .w_full()
-        .h(150.0)
+        .h(EMPTY_HEIGHT)
         .center()
         .child(
             col()
@@ -1532,6 +1709,270 @@ mod tests {
         let section = &ranked.sections[0];
         assert_eq!(section.total_matches, 20);
         assert_eq!(section.count_label(), "12 of 20");
+    }
+
+    fn catalog_state(query: &str) -> State {
+        let mut state = state_with(
+            vec![
+                repo("repo-catalog", "Catalog"),
+                repo("repo-gateway", "Gateway"),
+            ],
+            vec![pr(7, "feat: expose catalog pagination")],
+            vec![pipeline(101, "Catalog CI")],
+            query,
+        );
+        let snapshot = state.snapshots.values_mut().next().expect("snapshot");
+        snapshot.runs.push(crate::model::PipelineRun {
+            org_url: "https://dev.azure.com/contoso".into(),
+            org_name: "contoso".into(),
+            project: "Platform".into(),
+            pipeline_id: 101,
+            pipeline_name: "Catalog CI".into(),
+            id: 9001,
+            build_number: "20261201.7".into(),
+            status: "completed".into(),
+            result: "failed".into(),
+            source_branch: "main".into(),
+            repo: "Catalog".into(),
+            ..crate::model::PipelineRun::default()
+        });
+        let catalog = repo("repo-catalog", "Catalog");
+        state.repo_branches.insert(
+            branch_key(&catalog.org_url, &catalog.project, &catalog.name),
+            crate::state::BranchState {
+                branches: vec!["feature/catalog-cache".into()],
+                ..crate::state::BranchState::default()
+            },
+        );
+        state.repo_tags.insert(
+            catalog.key(),
+            crate::state::RepoTagState {
+                tags: vec![crate::model::RepoTag {
+                    name: "catalog-v1".into(),
+                    commit: "abc123".into(),
+                    ..crate::model::RepoTag::default()
+                }],
+                loading: false,
+                error: None,
+            },
+        );
+        state
+    }
+
+    #[test]
+    fn filter_options_cover_every_group_with_unique_labels_and_keys() {
+        let labels: Vec<&str> = PaletteFilter::ALL.iter().map(|f| f.label()).collect();
+        assert_eq!(
+            labels,
+            vec![
+                "All",
+                "Pull requests",
+                "Pipelines",
+                "Repositories",
+                "Branches & tags",
+                "Commands"
+            ]
+        );
+        let slugs: HashSet<&str> = PaletteFilter::ALL.iter().map(|f| f.slug()).collect();
+        assert_eq!(slugs.len(), PaletteFilter::ALL.len());
+        assert_eq!(PaletteFilter::default(), PaletteFilter::All);
+    }
+
+    #[test]
+    fn filters_exclude_other_groups_and_count_only_the_filtered_set() {
+        let mut state = catalog_state("catalog");
+        let all = ranked(&state);
+        let all_total = all.total_matches;
+        assert!(
+            all_total >= 6,
+            "fixture should match every group: {all_total}"
+        );
+
+        for (filter, expected) in [
+            (
+                PaletteFilter::PullRequests,
+                vec![PaletteItem::PullRequest(Box::new(pr(
+                    7,
+                    "feat: expose catalog pagination",
+                )))],
+            ),
+            (
+                PaletteFilter::Repositories,
+                vec![PaletteItem::Repository(Box::new(repo(
+                    "repo-catalog",
+                    "Catalog",
+                )))],
+            ),
+        ] {
+            state.set_palette_filter(filter);
+            let filtered = ranked(&state);
+            assert_eq!(filtered.total_matches, expected.len(), "{filter:?}");
+            assert_eq!(filtered.visible, expected.len(), "{filter:?}");
+            let items = results(&state);
+            assert_eq!(items.len(), expected.len(), "{filter:?}");
+            assert!(
+                items
+                    .iter()
+                    .zip(&expected)
+                    .all(|(a, b)| std::mem::discriminant(a) == std::mem::discriminant(b)),
+                "{filter:?} should keep only its own group"
+            );
+            // Section counts describe the filtered set, not the unfiltered one.
+            let section = &filtered.sections[0];
+            assert_eq!(section.total_matches, filtered.total_matches);
+        }
+
+        state.set_palette_filter(PaletteFilter::Branches);
+        let branches = results(&state);
+        assert_eq!(branches.len(), 2, "branches and tags belong to one filter");
+        assert!(
+            branches
+                .iter()
+                .all(|item| matches!(item, PaletteItem::Ref { .. }))
+        );
+
+        state.set_palette_filter(PaletteFilter::Commands);
+        let ranked_commands = ranked(&state);
+        assert_eq!(ranked_commands.total_matches, 0);
+        assert!(ranked_commands.sections.is_empty());
+        assert!(results(&state).is_empty());
+    }
+
+    #[test]
+    fn pipelines_filter_shows_definitions_and_runs_together() {
+        let mut state = catalog_state("catalog");
+        state.set_palette_filter(PaletteFilter::Pipelines);
+        let filtered = ranked(&state);
+        assert_eq!(filtered.total_matches, 2);
+        assert_eq!(filtered.visible, 2);
+        let labels: Vec<&str> = filtered.sections.iter().map(|s| s.label()).collect();
+        assert_eq!(labels, vec!["Pipelines", "Pipeline runs"]);
+        assert!(matches!(
+            filtered.sections[0].items.as_slice(),
+            [PaletteItem::Pipeline(pipeline)] if pipeline.id == 101
+        ));
+        assert!(matches!(
+            filtered.sections[1].items.as_slice(),
+            [PaletteItem::Run(run)] if run.id == 9001
+        ));
+    }
+
+    #[test]
+    fn query_and_filter_combine_and_the_filter_clears_caps_only_when_narrowed() {
+        let mut state = catalog_state("gateway");
+        state.set_palette_filter(PaletteFilter::PullRequests);
+        assert!(results(&state).is_empty());
+        assert_eq!(ranked(&state).total_matches, 0);
+
+        state.palette = rune::TextEdit::new("catalog");
+        state.set_palette_filter(PaletteFilter::Repositories);
+        let filtered = results(&state);
+        assert_eq!(filtered.len(), 1);
+        assert!(matches!(
+            &filtered[0],
+            PaletteItem::Repository(repo) if repo.name == "Catalog"
+        ));
+
+        // A narrowed empty query lists up to the per-group cap instead of the three-item taste.
+        let prs = (0..5)
+            .map(|n| pr(n, &format!("Catalog change {n}")))
+            .collect();
+        let mut state = state_with(Vec::new(), prs, Vec::new(), "");
+        assert_eq!(
+            ranked(&state)
+                .sections
+                .iter()
+                .find(|s| s.label() == "Pull requests")
+                .map(|s| s.items.len()),
+            Some(EMPTY_GROUP_LIMIT)
+        );
+        state.set_palette_filter(PaletteFilter::PullRequests);
+        let narrowed = ranked(&state);
+        assert_eq!(narrowed.total_matches, 5);
+        assert_eq!(narrowed.visible, 5);
+    }
+
+    #[test]
+    fn pull_request_numbers_match_with_or_without_hash_and_rank_exact_first() {
+        let prs = vec![
+            pr(315260, "Catalog prefix sibling"),
+            pr(31526, "Catalog exact match"),
+            pr(9001, "Fix 31526 in title only"),
+            pr(3152, "Catalog shorter number"),
+        ];
+        let mut state = state_with(Vec::new(), prs, Vec::new(), "#31526");
+        let exact: Vec<i64> = results(&state)
+            .into_iter()
+            .filter_map(|item| match item {
+                PaletteItem::PullRequest(pr) => Some(pr.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(exact.first(), Some(&31526), "#31526 must rank exact first");
+        assert!(exact.contains(&315260), "a prefix match remains searchable");
+        assert!(
+            !exact.contains(&9001) && !exact.contains(&3152),
+            "digits-only queries match PR numbers, not unrelated titles or fuzzy digits: {exact:?}"
+        );
+
+        state.palette = rune::TextEdit::new("31526");
+        let bare: Vec<i64> = results(&state)
+            .into_iter()
+            .filter_map(|item| match item {
+                PaletteItem::PullRequest(pr) => Some(pr.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            bare.first(),
+            Some(&31526),
+            "bare number must rank exact first"
+        );
+        assert!(bare.contains(&315260));
+
+        state.set_palette_filter(PaletteFilter::PullRequests);
+        state.palette = rune::TextEdit::new("#31526");
+        let filtered = ranked(&state);
+        assert_eq!(filtered.total_matches, 2);
+        assert!(filtered.sections[0].items.iter().all(|item| matches!(
+            item,
+            PaletteItem::PullRequest(pr) if pr.id == 31526 || pr.id == 315260
+        )));
+        assert!(matches!(
+            filtered.sections[0].items.first(),
+            Some(PaletteItem::PullRequest(pr)) if pr.id == 31526
+        ));
+
+        // A digits-only query that matches no PR number stays empty instead of inventing a
+        // title or fuzzy match.
+        state.palette = rune::TextEdit::new("#99999");
+        assert!(results(&state).is_empty());
+        state.set_palette_filter(PaletteFilter::All);
+        state.palette = rune::TextEdit::new("3152");
+        let fuzzy_prefix: Vec<i64> = results(&state)
+            .into_iter()
+            .filter_map(|item| match item {
+                PaletteItem::PullRequest(pr) => Some(pr.id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            fuzzy_prefix.first(),
+            Some(&3152),
+            "exact matches stay ahead of prefix matches"
+        );
+        assert!(pr_number_query("#").is_none());
+        assert!(pr_number_query(" #31526 ").is_some());
+        assert!(pr_number_query("abc31526").is_none());
+    }
+
+    #[test]
+    fn changing_the_filter_resets_the_selected_row() {
+        let mut state = catalog_state("catalog");
+        state.palette_index = 4;
+        state.set_palette_filter(PaletteFilter::Pipelines);
+        assert_eq!(state.palette_index, 0);
+        assert!(selected(&state).is_some());
     }
 
     #[test]

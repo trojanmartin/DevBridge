@@ -1168,6 +1168,67 @@ impl PaletteCommand {
     }
 }
 
+/// The result-type filter for the command palette. `All` shows every group; the other options
+/// narrow results to one concept while still combining with the search query. `Pipelines`
+/// covers both pipeline definitions and pipeline runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PaletteFilter {
+    #[default]
+    All,
+    PullRequests,
+    Pipelines,
+    Repositories,
+    Branches,
+    Commands,
+}
+
+impl PaletteFilter {
+    pub const ALL: [PaletteFilter; 6] = [
+        PaletteFilter::All,
+        PaletteFilter::PullRequests,
+        PaletteFilter::Pipelines,
+        PaletteFilter::Repositories,
+        PaletteFilter::Branches,
+        PaletteFilter::Commands,
+    ];
+
+    /// Chip label. Matches the section vocabulary used in the result list.
+    pub fn label(self) -> &'static str {
+        match self {
+            PaletteFilter::All => "All",
+            PaletteFilter::PullRequests => "Pull requests",
+            PaletteFilter::Pipelines => "Pipelines",
+            PaletteFilter::Repositories => "Repositories",
+            PaletteFilter::Branches => "Branches & tags",
+            PaletteFilter::Commands => "Commands",
+        }
+    }
+
+    /// Lowercase phrase used in the filtered empty state.
+    pub fn empty_noun(self) -> &'static str {
+        match self {
+            PaletteFilter::All => "results",
+            PaletteFilter::PullRequests => "pull requests",
+            PaletteFilter::Pipelines => "pipelines",
+            PaletteFilter::Repositories => "repositories",
+            PaletteFilter::Branches => "branches or tags",
+            PaletteFilter::Commands => "commands",
+        }
+    }
+
+    /// Stable fragment for chip keys.
+    pub fn slug(self) -> &'static str {
+        match self {
+            PaletteFilter::All => "all",
+            PaletteFilter::PullRequests => "pull-requests",
+            PaletteFilter::Pipelines => "pipelines",
+            PaletteFilter::Repositories => "repositories",
+            PaletteFilter::Branches => "branches",
+            PaletteFilter::Commands => "commands",
+        }
+    }
+}
+
 /// A cached thing or app action the command palette can open. Items own their data so a click
 /// handler can outlive the frame that built the row.
 #[derive(Clone, Debug)]
@@ -6360,6 +6421,7 @@ pub struct State {
     pub palette_open: bool,
     pub palette: TextEdit,
     pub palette_index: usize,
+    pub palette_filter: PaletteFilter,
     pub scope_org: Option<String>,
     pub scope_project: Option<String>,
     pub expanded_orgs: HashSet<String>,
@@ -6398,16 +6460,6 @@ pub struct State {
     pub pr_preset_menu: Option<usize>,
     /// The inline saved-view rename editor, when open. Transient.
     pub pr_preset_rename: Option<PrPresetRename>,
-    /// Selected inbox rows for bulk actions, keyed by `PullRequest::key()`. Reconciled with the
-    /// visible filtered rows before every action and whenever filters, tabs, search or pages
-    /// change. App-local and transient.
-    pub pr_selected: HashSet<String>,
-    /// Whether the bulk Copy links clipboard write is awaiting acknowledgement. Transient.
-    pub pr_bulk_copy_busy: bool,
-    /// The last bulk action failure, shown inline in the bulk bar until dismissed or superseded.
-    pub pr_bulk_error: Option<String>,
-    /// Pending confirmation count for opening many selected pull requests in the browser.
-    pub pr_bulk_open_confirm: Option<usize>,
     /// The row the list cursor is on. It highlights and receives focus; `selected_pr` is the PR
     /// whose detail owns the page, and only activation (click or Enter) sets that.
     pub pr_cursor: Option<String>,
@@ -7577,6 +7629,7 @@ impl State {
             palette_open: false,
             palette: TextEdit::default(),
             palette_index: 0,
+            palette_filter: PaletteFilter::All,
             scope_org: None,
             scope_project: None,
             expanded_orgs,
@@ -7601,10 +7654,6 @@ impl State {
             pr_preset_name: TextEdit::default(),
             pr_preset_menu: None,
             pr_preset_rename: None,
-            pr_selected: HashSet::new(),
-            pr_bulk_copy_busy: false,
-            pr_bulk_error: None,
-            pr_bulk_open_confirm: None,
             pr_cursor: None,
             pr_row_menu: None,
             selected_pr: None,
@@ -8325,7 +8374,6 @@ impl State {
 
     pub fn clear_page_search(&mut self) {
         *self.page_search_mut() = TextEdit::default();
-        self.pr_selection_changed();
     }
 
     /// Run a compound UI navigation as one history entry. Used by sidebar and overlay helpers
@@ -8589,10 +8637,6 @@ impl State {
         self.pr_presets_open = false;
         self.pr_preset_menu = None;
         self.pr_preset_rename = None;
-        self.pr_selected.clear();
-        self.pr_bulk_copy_busy = false;
-        self.pr_bulk_error = None;
-        self.pr_bulk_open_confirm = None;
         self.pipeline_filters_open = false;
         self.pipeline_tree_menu = false;
         self.pipeline_run_menu = None;
@@ -9721,16 +9765,13 @@ impl State {
     /// credential reads happen here.
     pub fn recover_after_panic(&mut self) {
         self.palette_open = false;
+        self.palette_filter = PaletteFilter::All;
         self.palette_index = 0;
         self.shortcuts_open = false;
         self.attention_open = false;
         self.pr_row_menu = None;
         self.pr_preset_menu = None;
         self.pr_preset_rename = None;
-        self.pr_selected.clear();
-        self.pr_bulk_copy_busy = false;
-        self.pr_bulk_error = None;
-        self.pr_bulk_open_confirm = None;
         self.pr_action_menu = None;
         self.pr_copy_link_menu = None;
         self.repo_actions_menu = false;
@@ -9795,7 +9836,6 @@ impl State {
         self.selected = selected;
         self.snapshots = snapshots;
         self.pr_seen = pr_seen;
-        self.pr_selection_changed();
         self.favorites = favorites;
         self.recents = recents;
         self.sync.last_synced = last_synced;
@@ -11952,12 +11992,13 @@ impl State {
         self.diff_stats.get(&pr.key()).copied()
     }
 
-    /// Open the global command palette with a clean query and selection. The caller focuses
-    /// `palette-input`; the palette itself is transient and never persisted.
+    /// Open the global command palette with a clean query, filter and selection. The caller
+    /// focuses `palette-input`; the palette itself is transient and never persisted.
     pub fn open_palette(&mut self) {
         self.pr_review_sheet = None;
         self.palette_open = true;
         self.palette = TextEdit::default();
+        self.palette_filter = PaletteFilter::All;
         self.palette_index = 0;
         self.clear_pending_focus();
     }
@@ -11966,6 +12007,14 @@ impl State {
     pub fn close_palette(&mut self) {
         self.palette_open = false;
         self.palette = TextEdit::default();
+        self.palette_filter = PaletteFilter::All;
+        self.palette_index = 0;
+    }
+
+    /// Change the palette's result-type filter and reset the highlighted row so the selection
+    /// never points past the new, shorter result list.
+    pub fn set_palette_filter(&mut self, filter: PaletteFilter) {
+        self.palette_filter = filter;
         self.palette_index = 0;
     }
 
@@ -12344,7 +12393,6 @@ impl State {
     /// background history paging so the filtered view can see the whole history.
     pub fn set_pr_project_selection(&mut self, projects: Vec<String>) {
         self.pr_projects = projects;
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12352,7 +12400,6 @@ impl State {
     /// Replace the selected inbox repositories. Local-only, like every filter edit.
     pub fn set_pr_repo_selection(&mut self, repos: Vec<String>) {
         self.pr_repos = repos;
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12360,7 +12407,6 @@ impl State {
     /// Replace the selected inbox authors. Local-only, like every filter edit.
     pub fn set_pr_author_selection(&mut self, authors: Vec<String>) {
         self.pr_authors = authors;
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12368,7 +12414,6 @@ impl State {
     /// Replace the source-branch substring filter. Local-only, like every filter edit.
     pub fn set_pr_source_branch_filter(&mut self, branch: impl Into<String>) {
         self.pr_source_branch = branch.into().trim().to_string();
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12376,7 +12421,6 @@ impl State {
     /// Replace the target-branch substring filter. Local-only, like every filter edit.
     pub fn set_pr_target_branch_filter(&mut self, branch: impl Into<String>) {
         self.pr_target_branch = branch.into().trim().to_string();
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12385,7 +12429,6 @@ impl State {
     pub fn clear_pr_project_filter(&mut self) {
         self.pr_projects.clear();
         self.pr_project_filter.close();
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12394,7 +12437,6 @@ impl State {
     pub fn clear_pr_repo_filter(&mut self) {
         self.pr_repos.clear();
         self.pr_repo_filter.close();
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12403,7 +12445,6 @@ impl State {
     pub fn clear_pr_author_filter(&mut self) {
         self.pr_authors.clear();
         self.pr_author_filter.close();
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12412,7 +12453,6 @@ impl State {
     pub fn clear_pr_source_branch_filter(&mut self) {
         self.pr_source_branch.clear();
         self.pr_source_branch_filter.close();
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12421,7 +12461,6 @@ impl State {
     pub fn clear_pr_target_branch_filter(&mut self) {
         self.pr_target_branch.clear();
         self.pr_target_branch_filter.close();
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
@@ -12495,7 +12534,6 @@ impl State {
         let had_filters =
             self.pr_inbox_active_filter_count() > 0 || !self.search.text.trim().is_empty();
         self.reset_pr_filters();
-        self.pr_selection_changed();
         self.search = TextEdit::default();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
@@ -12511,254 +12549,17 @@ impl State {
     /// Toggle the inbox's **Following** filter. This is a local filter over cached rows.
     pub fn toggle_pr_followed_filter(&mut self) {
         self.pr_followed_only = !self.pr_followed_only;
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
     }
 
-    /// Switch the inbox view tab and reconcile any bulk selection with the new visible rows.
+    /// Switch the inbox view tab.
     pub fn set_pr_view(&mut self, view: PrView) {
         if self.pr_view == view {
             return;
         }
         self.pr_view = view;
         self.pr_cursor = None;
-        self.pr_selection_changed();
-    }
-
-    /// Clear the bulk selection and any transient bulk error or open-in-browser confirmation.
-    pub fn clear_pr_selection(&mut self) {
-        self.pr_selected.clear();
-        self.pr_bulk_error = None;
-        self.pr_bulk_open_confirm = None;
-    }
-
-    /// Keep only selected rows that are still visible in the current filtered inbox. Leaving the
-    /// inbox or opening detail clears the selection; changing filters, search, tabs, sync
-    /// selection, stored page rows or snapshots drops rows that no longer belong to the visible
-    /// list and cancels any pending Open in browser confirmation.
-    pub fn pr_selection_changed(&mut self) {
-        self.pr_bulk_open_confirm = None;
-        if self.screen != Screen::PullRequests || self.selected_pr.is_some() {
-            self.pr_selected.clear();
-            self.pr_bulk_error = None;
-            self.pr_bulk_open_confirm = None;
-            return;
-        }
-        if self.pr_selected.is_empty() {
-            return;
-        }
-        let visible: HashSet<String> = self.visible_prs().into_iter().map(|pr| pr.key()).collect();
-        self.pr_selected.retain(|key| visible.contains(key));
-        if self.pr_selected.is_empty() {
-            self.pr_bulk_error = None;
-            self.pr_bulk_open_confirm = None;
-        }
-    }
-
-    /// The selected rows that are currently visible, in list order. Stale keys from a previous
-    /// filter, tab or page are ignored even before the next reconcile runs.
-    pub fn pr_selected_visible(&self) -> Vec<&PullRequest> {
-        if self.screen != Screen::PullRequests || self.selected_pr.is_some() {
-            return Vec::new();
-        }
-        self.visible_prs()
-            .into_iter()
-            .filter(|pr| self.pr_selected.contains(&pr.key()))
-            .collect()
-    }
-
-    /// Whether one visible row is selected for bulk actions.
-    pub fn pr_row_selected(&self, pr: &PullRequest) -> bool {
-        self.pr_selected.contains(&pr.key())
-    }
-
-    /// Flip one row's bulk selection. The selection is reconciled first so toggling a row never
-    /// resurrects stale keys from another filter or tab.
-    pub fn toggle_pr_selected(&mut self, pr: &PullRequest) {
-        self.pr_selection_changed();
-        let key = pr.key();
-        if !self.pr_selected.remove(&key) {
-            self.pr_selected.insert(key);
-        }
-        self.pr_bulk_error = None;
-        self.pr_bulk_open_confirm = None;
-    }
-
-    /// Header select-all for the visible inbox: select every visible row, or clear all when
-    /// every visible row is already selected.
-    pub fn toggle_pr_select_all_visible(&mut self) {
-        self.pr_selection_changed();
-        let visible: Vec<String> = self.visible_prs().into_iter().map(|pr| pr.key()).collect();
-        let all_selected =
-            !visible.is_empty() && visible.iter().all(|key| self.pr_selected.contains(key));
-        if all_selected {
-            self.pr_selected.clear();
-        } else {
-            self.pr_selected.extend(visible);
-        }
-        self.pr_bulk_error = None;
-        self.pr_bulk_open_confirm = None;
-    }
-
-    /// The visible selection's PRs, for actions invoked from the bulk bar.
-    pub fn selected_pr_models(&self) -> Vec<PullRequest> {
-        self.pr_selected_visible().into_iter().cloned().collect()
-    }
-
-    /// Mark selected PRs read (record their current fingerprint). Returns the number changed and
-    /// reports a storage failure without pretending the rows were saved.
-    pub fn mark_prs_read(&mut self, prs: &[PullRequest]) -> usize {
-        let mut changed = 0;
-        let mut failed = false;
-        for pr in prs {
-            if self.classify_pr(pr).is_none() {
-                continue;
-            }
-            let key = pr.key();
-            let fingerprint = pr.fingerprint();
-            let seen = PrSeen {
-                org_url: pr.org_url.clone(),
-                project: pr.project.clone(),
-                pr_id: pr.id,
-                fingerprint,
-                seen_at: now_iso(),
-            };
-            if self.db.set_pr_seen(&seen).is_ok() {
-                self.pr_seen.insert(key, seen);
-                changed += 1;
-            } else {
-                failed = true;
-            }
-        }
-        if failed {
-            let message = "Could not save every read state.".to_string();
-            self.pr_bulk_error = Some(message.clone());
-            self.toast(message, true);
-        } else {
-            self.pr_bulk_error = None;
-            self.pr_bulk_open_confirm = None;
-        }
-        if changed > 0 {
-            self.toast(
-                format!(
-                    "Marked {} pull request{} read",
-                    changed,
-                    if changed == 1 { "" } else { "s" }
-                ),
-                false,
-            );
-        }
-        changed
-    }
-
-    /// Mark selected PRs unread by forgetting their seen fingerprints. Returns the number
-    /// changed; only rows that were previously seen are counted.
-    pub fn mark_prs_unread(&mut self, prs: &[PullRequest]) -> usize {
-        let mut changed = 0;
-        let mut failed = false;
-        for pr in prs {
-            let key = pr.key();
-            if !self.pr_seen.contains_key(&key) {
-                continue;
-            }
-            if self
-                .db
-                .delete_pr_seen_row(&pr.org_url, &pr.project, pr.id)
-                .is_ok()
-            {
-                self.pr_seen.remove(&key);
-                changed += 1;
-            } else {
-                failed = true;
-            }
-        }
-        if failed {
-            let message = "Could not clear every read state.".to_string();
-            self.pr_bulk_error = Some(message.clone());
-            self.toast(message, true);
-        } else {
-            self.pr_bulk_error = None;
-            self.pr_bulk_open_confirm = None;
-        }
-        if changed > 0 {
-            self.toast(
-                format!(
-                    "Marked {} pull request{} unread",
-                    changed,
-                    if changed == 1 { "" } else { "s" }
-                ),
-                false,
-            );
-        }
-        changed
-    }
-
-    /// Whether any selected row has unread activity or a stored seen state, used for button
-    /// disabled states in the bulk bar without showing markers.
-    pub fn pr_selection_readiness(&self, prs: &[PullRequest]) -> (bool, bool) {
-        let any_unread = prs.iter().any(|pr| self.classify_pr(pr).is_some());
-        let any_seen = prs.iter().any(|pr| self.pr_seen.contains_key(&pr.key()));
-        (any_unread, any_seen)
-    }
-
-    /// Copy the canonical Azure DevOps links of selected PRs. A single link keeps the native
-    /// URL/title format; several links copy as one newline-separated plain-text list. The result
-    /// callback clears the bar's busy state and reports success or a clipboard failure.
-    pub fn copy_pr_bulk_links(&mut self, prs: &[PullRequest], tx: &mut Tx) {
-        let entries: Vec<(String, String)> = prs
-            .iter()
-            .filter(|pr| !pr.web_url.trim().is_empty())
-            .map(|pr| {
-                (
-                    crate::model::canonical_web_url(&pr.web_url),
-                    format!("#{} {}", pr.id, pr.title),
-                )
-            })
-            .collect();
-        if entries.is_empty() {
-            let message = "None of the selected pull requests have a link.".to_string();
-            self.pr_bulk_error = Some(message.clone());
-            self.toast(message, true);
-            return;
-        }
-        let count = entries.len();
-        let content = if count == 1 {
-            let (url, title) = &entries[0];
-            rune::ClipboardContent::new(url).with_url_and_title(url, title)
-        } else {
-            let text = entries
-                .iter()
-                .map(|(url, _)| url.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            rune::ClipboardContent::new(text)
-        };
-        self.pr_bulk_copy_busy = true;
-        self.pr_bulk_error = None;
-        self.pr_bulk_open_confirm = None;
-        tx.copy_rich_then(content, move |s: &mut State, result, tx| {
-            s.pr_bulk_copy_busy = false;
-            match result {
-                Ok(()) => {
-                    s.pr_bulk_error = None;
-                    s.pr_bulk_open_confirm = None;
-                    let message = if count == 1 {
-                        "Pull request link copied".to_string()
-                    } else {
-                        format!("Copied {count} pull request links")
-                    };
-                    s.toast(message.clone(), false);
-                    tx.announce(message, rune::LiveRegion::Polite);
-                }
-                Err(rune::CopyError::Superseded) => {}
-                Err(error) => {
-                    let message = format!("Could not copy the pull request links: {error}");
-                    s.pr_bulk_error = Some(message.clone());
-                    s.toast(message, true);
-                }
-            }
-        });
     }
 
     /// Number of active filter values shown on the Filters button badge.
@@ -13058,7 +12859,6 @@ impl State {
         self.pr_target_branch_filter.close();
         self.pr_group_filter.close();
         self.pr_cursor = None;
-        self.pr_selection_changed();
         self.disarm_pr_inbox_auto_load();
         self.maybe_auto_load_inbox_pages();
         self.close_pr_presets();
@@ -13598,7 +13398,6 @@ impl State {
         let _ = self.db.save_snapshot(&snapshot);
         self.snapshots.insert(key, snapshot);
         self.refresh_cached_pr_copies(pr);
-        self.pr_selection_changed();
     }
 
     /// Update every other cached copy of a fetched PR after a metadata refresh so an open detail
@@ -14479,9 +14278,6 @@ impl State {
         self.pr_review_sheet = None;
         self.pr_preset_menu = None;
         self.pr_preset_rename = None;
-        self.pr_selected.clear();
-        self.pr_bulk_error = None;
-        self.pr_bulk_open_confirm = None;
         self.reset_jira_interaction();
         if self.screen == screen {
             if self.diff_view.is_some() || self.pr_tab == PrTab::Conflicts {
@@ -22342,10 +22138,6 @@ impl State {
         self.pr_row_menu = None;
         self.pr_preset_menu = None;
         self.pr_preset_rename = None;
-        self.pr_selected.clear();
-        self.pr_bulk_copy_busy = false;
-        self.pr_bulk_error = None;
-        self.pr_bulk_open_confirm = None;
         self.pr_cursor = None;
         self.reset_open_pr_background();
         self.pr_policies_in_flight.clear();
@@ -24336,7 +24128,6 @@ impl State {
         }
         self.reset_pr_inbox_open_history();
         self.reset_repo_pr_history();
-        self.pr_selection_changed();
     }
 
     pub fn set_all_repos_synced(
@@ -24362,7 +24153,6 @@ impl State {
         }
         self.reset_pr_inbox_open_history();
         self.reset_repo_pr_history();
-        self.pr_selection_changed();
     }
 
     /// Drop only the selection that belongs to a project losing sync. Unsyncing one project must
@@ -28722,9 +28512,6 @@ impl State {
             s.pr_row_menu = None;
             s.pr_preset_menu = None;
             s.pr_preset_rename = None;
-            s.pr_selected.clear();
-            s.pr_bulk_error = None;
-            s.pr_bulk_open_confirm = None;
             if let Some(previous) = s.selected_pr.clone() {
                 s.cancel_pr_background(&previous);
             }
@@ -31083,7 +30870,6 @@ impl State {
                     );
                 }
                 self.snapshots.insert(key, snapshot);
-                self.pr_selection_changed();
                 self.sync.in_flight = self.sync.in_flight.saturating_sub(1);
                 if self.sync.in_flight == 0 {
                     self.sync.last_synced = Some(now_iso());
@@ -31676,7 +31462,6 @@ impl State {
                     }
                 }
                 self.maybe_auto_load_inbox_pages();
-                self.pr_selection_changed();
                 true
             }
             Msg::PrInboxOpenPage {
@@ -31717,7 +31502,6 @@ impl State {
                     }
                 }
                 self.maybe_auto_load_inbox_pages();
-                self.pr_selection_changed();
                 true
             }
             Msg::PrInboxAbandonedPage {
@@ -31758,7 +31542,6 @@ impl State {
                     }
                 }
                 self.maybe_auto_load_inbox_pages();
-                self.pr_selection_changed();
                 true
             }
             Msg::RepoPrHistoryPage {
@@ -39354,19 +39137,26 @@ mod tests {
         seed(&mut state);
         state.screen = Screen::Pipelines;
         state.palette = TextEdit::new("stale");
+        state.palette_filter = PaletteFilter::PullRequests;
         state.palette_index = 4;
 
         state.open_palette();
         assert!(state.palette_open);
         assert!(state.palette.text.is_empty());
+        assert_eq!(state.palette_filter, PaletteFilter::All);
         assert_eq!(state.palette_index, 0);
         assert_eq!(state.screen, Screen::Pipelines);
 
         state.palette = TextEdit::new("catalog");
         state.palette_index = 3;
+        state.set_palette_filter(PaletteFilter::Pipelines);
+        assert_eq!(state.palette_filter, PaletteFilter::Pipelines);
+        assert_eq!(state.palette_index, 0);
+        state.palette_index = 3;
         state.close_palette();
         assert!(!state.palette_open);
         assert!(state.palette.text.is_empty());
+        assert_eq!(state.palette_filter, PaletteFilter::All);
         assert_eq!(state.palette_index, 0);
         assert_eq!(state.screen, Screen::Pipelines);
     }

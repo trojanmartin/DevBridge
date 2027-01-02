@@ -34,9 +34,9 @@ use crate::release_tracker::{
 use crate::state::{
     AdoLinkForm, BranchState, CommentComposer, ConflictBlobState, ConflictDraft, DashboardChecks,
     Density, DiffContentMode, DiffImagePreview, DiffImageSide, DiffImageSideState, DiffLayout,
-    DiffListMode, DiffStats, DiffView, FocusTarget, MergeForm, OrgForm, PipelineParameter,
-    PrComments, PrCommitsState, PrConflictsState, PrDetail, PrFilterPreset, PrGroup,
-    PrInboxAbandoned, PrInlineImageState, PrSort, PrTab, PrUpdatesState, PrView,
+    DiffListMode, DiffStats, DiffView, FocusTarget, MergeForm, OrgForm, PaletteFilter,
+    PipelineParameter, PrComments, PrCommitsState, PrConflictsState, PrDetail, PrFilterPreset,
+    PrGroup, PrInboxAbandoned, PrInlineImageState, PrSort, PrTab, PrUpdatesState, PrView,
     ReleaseDetailState, ReleaseJiraGapState, ReleaseListState, RepoFilesView, RepoMode,
     RepoPrFilter, RepoPrHistory, RepoPrHistoryTrack, RepoReadmeState, RepoTagState,
     ReviewerGroupEntry, RunLog, RunPreview, RunView, Screen, SettingsCategory, SetupRepoGroup,
@@ -967,6 +967,7 @@ fn install(s: &mut State) {
     s.search = rune::TextEdit::default();
     s.palette_open = false;
     s.palette = rune::TextEdit::default();
+    s.palette_filter = PaletteFilter::All;
     s.palette_index = 0;
     s.pr_view = PrView::Open;
     s.pr_repos.clear();
@@ -4007,19 +4008,6 @@ pub fn pull_requests_saved_view_rename(s: &mut State) {
     s.begin_pr_preset_rename(2);
 }
 
-/// The pull-request inbox with three visible rows selected and the contextual bulk action bar
-/// visible. One selected row is already read so both Mark read and Mark unread are enabled.
-pub fn pull_requests_bulk_selection(s: &mut State) {
-    pull_requests_inbox(s);
-    let rows: Vec<PullRequest> = s.visible_prs().into_iter().take(3).cloned().collect();
-    if let Some(first) = rows.first() {
-        s.mark_pr_seen(first);
-    }
-    for pr in &rows {
-        s.toggle_pr_selected(pr);
-    }
-}
-
 /// The always-visible filter strip with active filters, a search query and a matching saved view
 /// so the active-filter summary names both the saved view and the custom filters.
 pub fn pull_requests_active_filters(s: &mut State) {
@@ -6524,6 +6512,24 @@ pub fn palette(s: &mut State) {
 pub fn palette_light(s: &mut State) {
     palette(s);
     s.theme = ThemeChoice::Light;
+}
+
+/// The command palette narrowed to pull requests.
+pub fn palette_filter_prs(s: &mut State) {
+    palette(s);
+    s.palette_filter = PaletteFilter::PullRequests;
+}
+
+/// The command palette narrowed to pipelines, showing definitions and runs together.
+pub fn palette_filter_pipelines(s: &mut State) {
+    palette(s);
+    s.palette_filter = PaletteFilter::Pipelines;
+}
+
+/// The command palette narrowed to a type with no matches for the query.
+pub fn palette_filter_empty(s: &mut State) {
+    palette(s);
+    s.palette_filter = PaletteFilter::Commands;
 }
 
 /// An empty palette showing every command and a taste of each cached group.
