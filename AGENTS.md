@@ -4,7 +4,7 @@
 
 - CI (`.github/workflows/ci.yml`) runs `cargo fmt --check` on macOS, then `cargo clippy --all-targets --locked -- -D warnings`, `cargo test --locked`, and `cargo build --release --locked` on Apple-silicon macOS and Windows x64.
 - A focused test is `cargo test --locked <name> -- --nocapture`. Smoke-test all deterministic UI scenes with `cargo test --locked tests::every_scene_renders -- --exact`.
-- When updating Rune, keep `rune`, `rune-kit`, and every `[patch.crates-io]` entry on the same Git URL and revision; verify with `rune check --pins-only`. `rune dev` hot-patches `src/ui/**/*.rs` with Dioxus CLI `0.7.10`; without it, the dev loop restarts on changes.
+- When updating Rune, keep `rune`, `rune-kit`, and `rune-notify` on the same Git URL and revision; Rune requires no `[patch.crates-io]` entries. Verify with `rune check --pins-only`. `rune dev` hot-patches `src/ui/**/*.rs` with Dioxus CLI `0.7.10`; without it, the dev loop restarts on changes.
 
 ## UI verification
 

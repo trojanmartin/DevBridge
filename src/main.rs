@@ -925,8 +925,11 @@ mod tests {
             .unwrap_or_else(|| panic!("fixture pipeline {project}/{pipeline_id}"));
         pipeline.key()
     }
-    fn a11y_find<'a>(v: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
-        if v["key"] == key {
+    fn a11y_find<'a>(
+        v: &'a rune::rune_json::Value,
+        key: &str,
+    ) -> Option<&'a rune::rune_json::Value> {
+        if v["key"].as_str() == Some(key) {
             return Some(v);
         }
         v["children"]
@@ -934,7 +937,7 @@ mod tests {
             .iter()
             .find_map(|child| a11y_find(child, key))
     }
-    fn a11y_states(v: &serde_json::Value, key: &str) -> Vec<String> {
+    fn a11y_states(v: &rune::rune_json::Value, key: &str) -> Vec<String> {
         a11y_find(v, key)
             .and_then(|node| node["states"].as_array())
             .map_or_else(Vec::new, |states| {
@@ -946,7 +949,7 @@ mod tests {
     }
     /// The presented row keys in visual tree order, without relying on layout rects (which can
     /// retain positions for keyed nodes across a grouping change).
-    fn a11y_keys_with_prefix(v: &serde_json::Value, prefix: &str, out: &mut Vec<String>) {
+    fn a11y_keys_with_prefix(v: &rune::rune_json::Value, prefix: &str, out: &mut Vec<String>) {
         if let Some(key) = v["key"].as_str()
             && key.starts_with(prefix)
         {
@@ -34521,7 +34524,7 @@ mod tests {
         runtime.instances().iter().any(|instance| {
             let cx = instance.rect[0] + instance.rect[2] * 0.5;
             let cy = instance.rect[1] + instance.rect[3] * 0.5;
-            instance.params[1] == rune::render::KIND_GLYPH
+            instance.kind() == Some(rune::render::Kind::Glyph)
                 && cx >= rect[0]
                 && cx <= rect[0] + rect[2]
                 && cy >= rect[1]
@@ -50119,8 +50122,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             let a11y = runtime.accessibility_json();
             let group =
                 a11y_find(&a11y, "settings-density").expect("density radiogroup in a11y tree");
-            assert_eq!(group["role"], "radio-group", "{size:?}");
-            assert_eq!(group["name"], "Row density", "{size:?}");
+            assert_eq!(group["role"].as_str(), Some("radio-group"), "{size:?}");
+            assert_eq!(group["name"].as_str(), Some("Row density"), "{size:?}");
             assert!(
                 keyed_rect(&runtime, "settings-density")[3] >= 28.0,
                 "{size:?}"
@@ -50982,8 +50985,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             // The card is present and labelled in the accessibility tree (not inert).
             let a11y = runtime.accessibility_json();
             let node = a11y_find(&a11y, "toast").expect("toast is in the a11y tree");
-            assert_eq!(node["role"], "status", "{size:?}");
-            assert_eq!(node["name"], message, "{size:?}");
+            assert_eq!(node["role"].as_str(), Some("status"), "{size:?}");
+            assert_eq!(node["name"].as_str(), Some(message.as_str()), "{size:?}");
             assert!(
                 a11y_find(&a11y, "toast-undo").is_some(),
                 "{size:?} Undo is exposed to a11y"
@@ -51079,8 +51082,8 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             assert!(runtime.find("toast-copy-details").is_some(), "{size:?}");
             let long_a11y = runtime.accessibility_json();
             let long_node = a11y_find(&long_a11y, "toast").expect("error toast in a11y");
-            assert_eq!(long_node["role"], "alert", "{size:?}");
-            assert_eq!(long_node["name"], long, "{size:?}");
+            assert_eq!(long_node["role"].as_str(), Some("alert"), "{size:?}");
+            assert_eq!(long_node["name"].as_str(), Some(long), "{size:?}");
             let clipboard = rune::clipboard::memory();
             runtime.use_clipboard(&clipboard);
             click(&mut runtime, "toast-copy-details");

@@ -8,15 +8,15 @@ description = "Local-first Azure DevOps desktop viewer built with Rust and Rune"
 hot = ["rune/hot"]
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", default-features = false, features = ["markdown", "sortable", "syntax"] }
-rune-notify = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "53466eb6c434d60e5f7652070f986e70c6ac40de" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "53466eb6c434d60e5f7652070f986e70c6ac40de", default-features = false, features = ["markdown", "sortable", "syntax", "code-editor", "extra-widgets", "media-viewer", "shell-layout"] }
+rune-notify = { git = "https://github.com/anomalyco/rune", rev = "53466eb6c434d60e5f7652070f986e70c6ac40de" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml = "0.9"
 rusqlite = { version = "0.44", features = ["bundled"] }
 chrono = { version = "0.4.46", default-features = false, features = ["clock", "std"] }
-reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "rustls", "gzip"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["blocking", "json", "rustls", "gzip"] }
 base64 = "0.23"
 regex = "1"
 similar = "3.3"
@@ -24,29 +24,13 @@ sha2 = "0.11"
 
 [dev-dependencies]
 # Read-only Tx inspection (`Tx::announcements`) for toast announcement tests.
-rune = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6", features = ["test-support"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "53466eb6c434d60e5f7652070f986e70c6ac40de", features = ["test-support"] }
 
 [target.'cfg(windows)'.dependencies]
 # Reads and writes the per-user devbridge:// scheme registration.
 windows-registry = "0.101"
 
-# Cargo does not inherit [patch.crates-io] from dependencies; keep these on the same URL and rev as `rune`.
-# Rune vendors AccessKit and tiny-skia-path as renamed path dependencies (`rune-accesskit-*`,
-# `rune-tiny-skia-path`), so an app patches none of those.
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "5455269fd7f210a0ce77a2a680475a5b50b912c6" }
-
 [profile.rune-hot]
 inherits = "dev"
 debug = 0
 incremental = true
-
-[profile.rune-hot.package.png]
-opt-level = 3
-
-[profile.rune-hot.package.fdeflate]
-opt-level = 3

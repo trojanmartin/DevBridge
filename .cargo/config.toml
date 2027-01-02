@@ -1,0 +1,4 @@
+# Tests drive Rune's Runtime<State> inline on each test thread; State and the runtime are large
+# enough that the default 2 MiB test-thread stack is tight. Give test binaries an 8 MiB stack.
+[env]
+RUST_MIN_STACK = "8388608"

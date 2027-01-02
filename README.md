@@ -168,4 +168,4 @@ Notifications need the OS notification permission and an installed/bundled app (
 
 ## Rune pin
 
-Rune is pinned to revision `5455269fd7f2`. Update `rune` and every `[patch.crates-io]` entry together, then run `rune check --pins-only`. Rune vendors AccessKit and tiny-skia-path as renamed path dependencies, so those are not patched here.
+Rune is pinned to revision `53466eb6c434`. Update `rune`, `rune-kit` and `rune-notify` together on the same URL and revision, then run `rune check --pins-only`. Rune requires no `[patch.crates-io]` entries.
