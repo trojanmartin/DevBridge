@@ -135,15 +135,26 @@ fn step(s: &mut State, delta: isize) -> bool {
         None => 0,
     };
     let target = (*prs[index]).clone();
+    let near_end = index.saturating_add(3) >= prs.len();
     if s.screen == Screen::Repositories || s.selected_pr.is_some() {
         if s.selected_pr.as_deref() != Some(target.key().as_str()) {
             s.select_pr(&target);
+        }
+        if s.screen == Screen::Repositories
+            && s.repo_mode == crate::state::RepoMode::PullRequests
+            && near_end
+            && let Some(repo) = s.selected_repo_ref().cloned()
+        {
+            s.auto_load_repo_prs_near_bottom(&repo);
         }
         return true;
     }
     s.set_pr_cursor(target.key());
     if !s.pr_navigation_field_focused() {
         s.request_key_focus(pr_row_key(&target));
+    }
+    if near_end {
+        s.auto_load_current_inbox_page();
     }
     true
 }
@@ -1267,8 +1278,7 @@ fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 3], summary:
     let mut tabs = page_tab_strip(k)
         .key("pr-view-tabs")
         .role("tablist")
-        .label("Pull request views")
-        .on_visible(|s: &mut State, on, _| s.pr_inbox_scrolled = !on);
+        .label("Pull request views");
     for view in PrView::ALL {
         let label = if compact { view.short() } else { view.label() };
         let count = counts[view.index()];
@@ -1290,31 +1300,36 @@ fn pr_view_tabs(s: &State, k: &Kit, compact: bool, counts: &[usize; 3], summary:
     tabs
 }
 
-/// The lazy history footer under the merged inbox. It shows progress, an end state or a retry,
-/// and its visible callback loads the next page only after the inbox has been scrolled.
-fn pr_inbox_history_footer(s: &State, k: &Kit) -> El {
+/// Subtle loading or retry row under a lazy inbox track. Exhausted and idle tracks render
+/// nothing at all: there is no load-more button and no end-of-history footer.
+fn pr_inbox_history_footer(s: &State, k: &Kit) -> Option<El> {
     let history = &s.pr_inbox_history;
-    let mut footer = row()
-        .key("pr-inbox-history-footer")
-        .w_full()
-        .h(40.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .on_visible(|s: &mut State, on, _| {
-            if on {
-                s.maybe_load_older_inbox_prs();
-            }
-        });
     if history.loading {
-        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
-            text("Loading older pull requests…")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .key("pr-inbox-history-loading"),
+        return Some(
+            row()
+                .key("pr-inbox-history-footer")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).build(k))
+                .child(
+                    text("Loading older pull requests…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key("pr-inbox-history-loading"),
+                ),
         );
-    } else if let Some(error) = &history.error {
-        footer = footer
+    }
+    history.error.as_ref().map(|error| {
+        row()
+            .key("pr-inbox-history-footer")
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
             .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
             .child(
                 text("Couldn't load older pull requests.")
@@ -1330,54 +1345,39 @@ fn pr_inbox_history_footer(s: &State, k: &Kit) -> El {
                     .on_press(|s: &mut State| s.retry_inbox_history())
                     .build(k)
                     .key("pr-inbox-history-retry"),
-            );
-    } else if history.exhausted {
-        footer = footer.child(
-            text("End of merged history")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .key("pr-inbox-history-end"),
-        );
-    } else {
-        footer = footer.child(
-            Button::new("Load older pull requests")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::CLOCK)
-                .control_size(ControlSize::Small)
-                .help("Load the next page of older completed pull requests")
-                .on_press(|s: &mut State| s.load_older_inbox_prs())
-                .build(k)
-                .key("pr-inbox-history-load"),
-        );
-    }
-    footer
+            )
+    })
 }
 
-/// The lazy active-PR footer under the Open view. Like merged history, its visible callback only
-/// loads after the inbox has been scrolled; the explicit button works at any time.
-fn pr_inbox_open_footer(s: &State, k: &Kit) -> El {
+/// Subtle loading or retry row under the Open view; exhausted and idle tracks render nothing.
+fn pr_inbox_open_footer(s: &State, k: &Kit) -> Option<El> {
     let open = &s.pr_inbox_open;
-    let mut footer = row()
-        .key("pr-inbox-open-footer")
-        .w_full()
-        .h(40.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .on_visible(|s: &mut State, on, _| {
-            if on {
-                s.maybe_load_older_inbox_open_prs();
-            }
-        });
     if open.loading {
-        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
-            text("Loading more open pull requests…")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .key("pr-inbox-open-loading"),
+        return Some(
+            row()
+                .key("pr-inbox-open-footer")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).build(k))
+                .child(
+                    text("Loading more open pull requests…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key("pr-inbox-open-loading"),
+                ),
         );
-    } else if let Some(error) = &open.error {
-        footer = footer
+    }
+    open.error.as_ref().map(|error| {
+        row()
+            .key("pr-inbox-open-footer")
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
             .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
             .child(
                 text("Couldn't load more open pull requests.")
@@ -1393,54 +1393,39 @@ fn pr_inbox_open_footer(s: &State, k: &Kit) -> El {
                     .on_press(|s: &mut State| s.retry_inbox_open())
                     .build(k)
                     .key("pr-inbox-open-retry"),
-            );
-    } else if open.exhausted {
-        footer = footer.child(
-            text("End of open pull requests")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .key("pr-inbox-open-end"),
-        );
-    } else {
-        footer = footer.child(
-            Button::new("Load more open pull requests")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::CLOCK)
-                .control_size(ControlSize::Small)
-                .help("Page the rest of the project's active pull requests")
-                .on_press(|s: &mut State| s.load_older_inbox_open_prs())
-                .build(k)
-                .key("pr-inbox-open-load"),
-        );
-    }
-    footer
+            )
+    })
 }
 
-/// The lazy abandoned-PR footer under the Abandoned view. Like merged history, its visible
-/// callback only loads after the inbox has been scrolled; the explicit button works at any time.
-fn pr_inbox_abandoned_footer(s: &State, k: &Kit) -> El {
+/// Subtle loading or retry row under the Abandoned view; exhausted and idle tracks render nothing.
+fn pr_inbox_abandoned_footer(s: &State, k: &Kit) -> Option<El> {
     let abandoned = &s.pr_inbox_abandoned;
-    let mut footer = row()
-        .key("pr-inbox-abandoned-footer")
-        .w_full()
-        .h(40.0)
-        .px(12.0)
-        .gap(8.0)
-        .center_y()
-        .on_visible(|s: &mut State, on, _| {
-            if on {
-                s.maybe_load_older_inbox_abandoned_prs();
-            }
-        });
     if abandoned.loading {
-        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
-            text("Loading more abandoned pull requests…")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .key("pr-inbox-abandoned-loading"),
+        return Some(
+            row()
+                .key("pr-inbox-abandoned-footer")
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).build(k))
+                .child(
+                    text("Loading more abandoned pull requests…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key("pr-inbox-abandoned-loading"),
+                ),
         );
-    } else if let Some(error) = &abandoned.error {
-        footer = footer
+    }
+    abandoned.error.as_ref().map(|error| {
+        row()
+            .key("pr-inbox-abandoned-footer")
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
             .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
             .child(
                 text("Couldn't load more abandoned pull requests.")
@@ -1456,27 +1441,8 @@ fn pr_inbox_abandoned_footer(s: &State, k: &Kit) -> El {
                     .on_press(|s: &mut State| s.retry_inbox_abandoned())
                     .build(k)
                     .key("pr-inbox-abandoned-retry"),
-            );
-    } else if abandoned.exhausted {
-        footer = footer.child(
-            text("End of abandoned history")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .key("pr-inbox-abandoned-end"),
-        );
-    } else {
-        footer = footer.child(
-            Button::new("Load more abandoned pull requests")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::CLOCK)
-                .control_size(ControlSize::Small)
-                .help("Load the next page of abandoned pull requests")
-                .on_press(|s: &mut State| s.load_older_inbox_abandoned_prs())
-                .build(k)
-                .key("pr-inbox-abandoned-load"),
-        );
-    }
-    footer
+            )
+    })
 }
 
 /// Compact filter value summary for the active-filter line: first value, then `+N` like the
@@ -2072,14 +2038,15 @@ pub fn view(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
             compact,
         ));
     }
-    if selected.is_none() && s.pr_view == PrView::Merged {
-        rows = rows.child(pr_inbox_history_footer(s, k));
-    }
-    if selected.is_none() && s.pr_view == PrView::Open {
-        rows = rows.child(pr_inbox_open_footer(s, k));
-    }
-    if selected.is_none() && s.pr_view == PrView::Abandoned {
-        rows = rows.child(pr_inbox_abandoned_footer(s, k));
+    if selected.is_none() {
+        let footer = match s.pr_view {
+            PrView::Merged => pr_inbox_history_footer(s, k),
+            PrView::Open => pr_inbox_open_footer(s, k),
+            PrView::Abandoned => pr_inbox_abandoned_footer(s, k),
+        };
+        if let Some(footer) = footer {
+            rows = rows.child(footer);
+        }
     }
     let list_card = card(k).key("pr-inbox-list-card").w_full().child(header);
     let list = list_card.child(rows);

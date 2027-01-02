@@ -15,6 +15,7 @@ use rune::TextEdit;
 use crate::diff::{self, FileContent, FileDiff, PrChange};
 use crate::find::{FindHits, FindState};
 use crate::model::RepoTag;
+use crate::scroll_load::AutoLoadScroll;
 use crate::state::DiffLayout;
 
 /// One directory response is capped before it reaches the UI. Azure DevOps can return a very
@@ -88,7 +89,7 @@ impl RepoRef {
 }
 
 /// One commit page. Azure DevOps caps a single page at [`COMMITS_PAGE_SIZE`]; the state layer
-/// keeps at most [`MAX_COMMITS`] rows before the footer reports the history as capped.
+/// keeps at most [`MAX_COMMITS`] rows before stopping older-page loads.
 pub const COMMITS_PAGE_SIZE: usize = 50;
 pub const MAX_COMMITS: usize = 500;
 /// A full commit message is rendered in the detail pane, but never unbounded.
@@ -472,6 +473,8 @@ pub struct RepoCommitsState {
     pub diff_layout: DiffLayout,
     /// Wrap long code lines in commit diffs. `None` means the default on state.
     pub diff_wrap: Option<bool>,
+    /// Near-bottom scroll arming for automatic older-page loading.
+    pub scroll: AutoLoadScroll,
 }
 
 impl RepoCommitsState {
@@ -518,6 +521,7 @@ impl RepoCommitsState {
         self.detail = None;
         self.detail_seq = self.detail_seq.wrapping_add(1);
         self.select_first = false;
+        self.scroll.reset();
     }
 
     /// Reserve the page at `skip`. Returns the generation to carry in the worker message.
@@ -817,12 +821,20 @@ pub struct RepoBranchesState {
     pub stats_target: usize,
     /// The endpoint is unavailable for this repository; rows still browse/copy/open.
     pub stats_unavailable: bool,
+    /// Near-bottom scroll arming for automatic stats batches.
+    pub scroll: AutoLoadScroll,
+    /// The reader reached the bottom; continue batches as replies land until exhausted.
+    pub auto_load_stats: bool,
 }
 
 impl RepoBranchesState {
     /// Switch tabs without touching the loaded names or the bounded stats cache.
     pub fn set_tab(&mut self, tab: RepoBranchesTab) {
-        self.tab = tab;
+        if self.tab != tab {
+            self.tab = tab;
+            self.scroll.disarm();
+            self.auto_load_stats = false;
+        }
     }
 
     /// Drop loaded names, stats and paging for a repo switch or explicit refresh.
@@ -842,6 +854,8 @@ impl RepoBranchesState {
         self.stats_cursor = 0;
         self.stats_target = 0;
         self.stats_unavailable = false;
+        self.scroll.reset();
+        self.auto_load_stats = false;
     }
 
     pub fn apply_branches(&mut self, mut branches: Vec<String>) {
@@ -983,7 +997,7 @@ impl RepoCodeSearchMode {
 pub const CODE_SEARCH_MIN_QUERY_CHARS: usize = 2;
 /// One Search page. The service trims `$top` when it is larger, so keep the page modest.
 pub const CODE_SEARCH_PAGE_SIZE: usize = 50;
-/// The result list stops here even when the service has more matches. The footer says so.
+/// The result list stops here even when the service has more matches; nothing trails the list.
 pub const MAX_CODE_SEARCH_RESULTS: usize = 200;
 /// Debounce for a typed code query. The timer is armed by `poll`, never by render.
 pub const CODE_SEARCH_DEBOUNCE_SECS: f64 = 0.25;
@@ -1297,6 +1311,8 @@ pub struct RepoCodeSearchState {
     /// Offset of the page currently in flight, so a mismatched reply is dropped.
     pub requested_skip: usize,
     pub exhausted: bool,
+    /// Near-bottom scroll arming for automatic next-page loading.
+    pub scroll: AutoLoadScroll,
 }
 
 impl RepoCodeSearchState {
@@ -1333,6 +1349,7 @@ impl RepoCodeSearchState {
         self.exhausted = false;
         self.active_query.clear();
         self.due = self.ready_query().map(|_| now + CODE_SEARCH_DEBOUNCE_SECS);
+        self.scroll.reset();
     }
 
     /// Drop the armed debounce without touching the loaded results.
@@ -1356,6 +1373,7 @@ impl RepoCodeSearchState {
         self.exhausted = false;
         self.active_query.clear();
         self.due = None;
+        self.scroll.reset();
     }
 
     /// Switch the ref. Results belong to one ref, so they are dropped and a reply for the old ref
@@ -1378,6 +1396,7 @@ impl RepoCodeSearchState {
         self.exhausted = false;
         self.active_query.clear();
         self.due = None;
+        self.scroll.reset();
     }
 
     /// Reserve the page at `skip`. Returns the generation to carry in the worker message.
@@ -1490,6 +1509,7 @@ impl RepoCodeSearchState {
         self.local = false;
         self.error = None;
         self.loading = false;
+        self.scroll.reset();
     }
 
     /// Whether the stopped list can load another page.
@@ -3407,7 +3427,7 @@ mod tests {
         );
         assert!(state.exhausted, "a short page ends the list");
 
-        // Pages continue until the hard cap, then the footer stops offering more.
+        // Pages continue until the hard cap, then the list stops loading more.
         let mut state = RepoCodeSearchState::new(Some(RepoRef::new(RepoRefKind::Branch, "main")));
         state.query = TextEdit::new("health");
         state.query_changed(0.0);

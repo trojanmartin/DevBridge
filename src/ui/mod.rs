@@ -689,10 +689,20 @@ fn content(s: &State, k: &Kit, compact: bool, viewport_height: f32, layers: &mut
                 | crate::state::PrTab::Updates
         );
     let mut scroller = col()
+        .key("page-scroll")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::default());
+        .scroll(ScrollSpec::default())
+        .on_scroll_offset(
+            s.pr_inbox_scroll
+                .watch(crate::scroll_load::LOAD_MORE_MARGIN),
+        )
+        .on_scroll_tail_gap_if(
+            crate::scroll_load::LOAD_MORE_MARGIN,
+            |s: &mut State, far| s.pr_inbox_scroll_tail(far),
+        )
+        .on_at_bottom_if(|s: &mut State, at| at && s.pr_inbox_scroll_tail(false));
     if pr_header_open {
         // Leave room for the sticky PR header when page scroll reveals a keyed target (find,
         // review links, comment controls) so it never lands underneath the header.

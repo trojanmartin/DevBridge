@@ -27,6 +27,7 @@ mod pr_media;
 mod pr_title;
 mod prose;
 mod release_tracker;
+mod scroll_load;
 mod single_instance;
 mod state;
 mod ui;
@@ -6237,12 +6238,12 @@ mod tests {
             click(&mut runtime, "tab-Abandoned");
             assert_eq!(runtime.state.pr_view, state::PrView::Abandoned);
             assert!(
-                runtime.find("pr-inbox-abandoned-footer").is_some(),
-                "{size:?}"
+                runtime.find("pr-inbox-abandoned-footer").is_none(),
+                "{size:?} exhausted abandoned history has no footer"
             );
-            assert_eq!(
-                element_text(&runtime, "pr-inbox-abandoned-end").as_deref(),
-                Some("End of abandoned history"),
+            assert!(runtime.find("pr-inbox-abandoned-end").is_none(), "{size:?}");
+            assert!(
+                runtime.find("pr-inbox-abandoned-load").is_none(),
                 "{size:?}"
             );
             for id in [31_842, 30_855] {
@@ -6535,10 +6536,8 @@ mod tests {
         assert_eq!(runtime.state.pr_inbox_history.rows.len(), 2);
         assert_eq!(runtime.state.pr_inbox_history.page, 2);
         assert!(runtime.state.pr_inbox_history.exhausted);
-        assert_eq!(
-            element_text(&runtime, "pr-inbox-history-end").as_deref(),
-            Some("End of merged history")
-        );
+        assert!(runtime.find("pr-inbox-history-footer").is_none());
+        assert!(runtime.find("pr-inbox-history-end").is_none());
         assert_eq!(
             ui::prs::visible_prs(&runtime.state)
                 .iter()
@@ -6621,10 +6620,12 @@ mod tests {
                 };
             });
             runtime.frame(1.0 / 60.0);
-            assert_eq!(
-                element_text(&runtime, "pr-inbox-history-end").as_deref(),
-                Some("End of merged history")
+            assert!(
+                runtime.find("pr-inbox-history-footer").is_none(),
+                "{size:?} exhausted history has no footer"
             );
+            assert!(runtime.find("pr-inbox-history-end").is_none(), "{size:?}");
+            assert!(runtime.find("pr-inbox-history-load").is_none(), "{size:?}");
         }
     }
     #[test]
@@ -6634,7 +6635,7 @@ mod tests {
             s.pr_view = state::PrView::Merged;
             s.backend = None;
             s.pr_inbox_history = state::PrInboxHistory::default();
-            s.pr_inbox_scrolled = false;
+            s.pr_inbox_scroll.reset();
         });
         runtime.frame(1.0 / 60.0);
         assert!(
@@ -6642,36 +6643,44 @@ mod tests {
             "rendering does not load older pages"
         );
 
-        runtime.update(|s, _| s.maybe_load_older_inbox_prs());
-        assert!(
-            runtime.state.pr_inbox_history.error.is_none(),
-            "an unscrolled inbox does not load"
-        );
-        runtime.update(|s, _| s.pr_inbox_scrolled = true);
-        runtime.update(|s, _| s.maybe_load_older_inbox_prs());
+        runtime.update(|s, _| {
+            assert!(!s.pr_inbox_scroll_tail(false));
+            assert!(s.pr_inbox_history.error.is_none());
+        });
+        runtime.update(|s, _| {
+            let mut pos = rune::ScrollPos::default();
+            pos.max = [0.0, 100.0];
+            pos.source = rune::ScrollSource::Direct;
+            s.pr_inbox_scroll
+                .watch(crate::scroll_load::LOAD_MORE_MARGIN)(pos);
+        });
+        runtime.update(|s, _| {
+            assert!(s.pr_inbox_scroll_tail(false));
+        });
         assert!(
             runtime.state.pr_inbox_history.error.is_some(),
-            "scrolling arms the next page"
+            "a near-bottom scroll arms and loads the next page"
         );
 
         runtime.update(|s, _| {
             s.pr_inbox_history = state::PrInboxHistory::default();
-            s.pr_inbox_scrolled = false;
+            s.pr_inbox_scroll.reset();
         });
         click(&mut runtime, "search");
-        runtime.update(|s, _| s.pr_inbox_scrolled = true);
         type_text(&mut runtime, "catalog");
-        assert!(
-            !runtime.state.pr_inbox_scrolled,
-            "typing disarms automatic loading"
-        );
-        runtime.update(|s, _| s.maybe_load_older_inbox_prs());
-        assert!(
-            runtime.state.pr_inbox_history.error.is_none(),
-            "a filtered list cannot trigger a page load"
-        );
-
-        runtime.update(|s, _| s.pr_search_focus_changed(false));
+        runtime.update(|s, _| {
+            let mut pos = rune::ScrollPos::default();
+            pos.max = [0.0, 100.0];
+            pos.source = rune::ScrollSource::Direct;
+            s.pr_inbox_scroll
+                .watch(crate::scroll_load::LOAD_MORE_MARGIN)(pos);
+            assert!(!s.pr_inbox_scroll_tail(false));
+            assert!(
+                s.pr_inbox_history.error.is_none(),
+                "a focused search field blocks automatic loading"
+            );
+            s.pr_search_focus_changed(false);
+        });
         assert!(
             runtime.state.pr_inbox_history.error.is_some(),
             "leaving the search field with an active query pages history in the background"
@@ -6680,7 +6689,7 @@ mod tests {
         runtime.update(|s, _| {
             s.search = rune::TextEdit::default();
             s.pr_inbox_history = state::PrInboxHistory::default();
-            s.pr_inbox_scrolled = false;
+            s.pr_inbox_scroll.reset();
             s.pr_search_focus_changed(false);
         });
         assert!(
@@ -6702,7 +6711,7 @@ mod tests {
         tall.update(|s, _| {
             s.pr_view = state::PrView::Merged;
             s.backend = None;
-            s.pr_inbox_scrolled = false;
+            s.pr_inbox_scroll.reset();
             s.pr_inbox_history = state::PrInboxHistory {
                 scope: "test".into(),
                 rows,
@@ -6715,7 +6724,7 @@ mod tests {
             tall.state.pr_inbox_history.error.is_none(),
             "the tall list starts without a page load"
         );
-        for _ in 0..3 {
+        for _ in 0..4 {
             tall.wheel(900.0, 620.0, -900.0);
             for _ in 0..4 {
                 tall.frame(1.0 / 60.0);
@@ -6723,7 +6732,7 @@ mod tests {
         }
         assert!(
             tall.state.pr_inbox_history.error.is_some(),
-            "scrolling the footer into view loads the next page"
+            "scrolling near the bottom loads the next page"
         );
     }
     #[test]
@@ -6942,7 +6951,7 @@ mod tests {
                 s.pr_view = state::PrView::Open;
                 s.backend = None;
                 s.pr_inbox_open = state::PrInboxOpen::default();
-                s.pr_inbox_scrolled = false;
+                s.pr_inbox_scroll.reset();
             });
             runtime.frame(1.0 / 60.0);
             assert!(
@@ -6950,8 +6959,11 @@ mod tests {
                 "rendering starts no page at {size:?}"
             );
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
-            assert!(runtime.find("pr-inbox-open-footer").is_some(), "{size:?}");
-            assert!(runtime.find("pr-inbox-open-load").is_some(), "{size:?}");
+            assert!(
+                runtime.find("pr-inbox-open-footer").is_none(),
+                "{size:?} idle open track has no footer"
+            );
+            assert!(runtime.find("pr-inbox-open-load").is_none(), "{size:?}");
             let before_count: usize = element_text(&runtime, "tab-Open-count")
                 .expect("open tab count")
                 .parse()
@@ -7010,6 +7022,7 @@ mod tests {
 
             runtime.update(|s, _| s.pr_inbox_open.loading = true);
             runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("pr-inbox-open-footer").is_some(), "{size:?}");
             assert_eq!(
                 element_text(&runtime, "pr-inbox-open-loading").as_deref(),
                 Some("Loading more open pull requests…"),
@@ -7044,11 +7057,9 @@ mod tests {
                 };
             });
             runtime.frame(1.0 / 60.0);
-            assert_eq!(
-                element_text(&runtime, "pr-inbox-open-end").as_deref(),
-                Some("End of open pull requests"),
-                "{size:?}"
-            );
+            assert!(runtime.find("pr-inbox-open-footer").is_none(), "{size:?}");
+            assert!(runtime.find("pr-inbox-open-end").is_none(), "{size:?}");
+            assert!(runtime.find("pr-inbox-open-load").is_none(), "{size:?}");
         }
     }
     #[test]
@@ -7067,8 +7078,11 @@ mod tests {
                 "rendering starts no repository page at {size:?}"
             );
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
-            assert!(runtime.find("repo-pr-open-footer").is_some(), "{size:?}");
-            assert!(runtime.find("repo-pr-open-load").is_some(), "{size:?}");
+            assert!(
+                runtime.find("repo-pr-open-footer").is_none(),
+                "{size:?} idle open track has no footer"
+            );
+            assert!(runtime.find("repo-pr-open-load").is_none(), "{size:?}");
 
             let repo = runtime
                 .state
@@ -7125,6 +7139,7 @@ mod tests {
 
             runtime.update(|s, _| s.repo_pr_history.open.loading = true);
             runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("repo-pr-open-footer").is_some(), "{size:?}");
             assert_eq!(
                 element_text(&runtime, "repo-pr-open-loading").as_deref(),
                 Some("Loading more open pull requests…"),
@@ -7144,11 +7159,9 @@ mod tests {
                 s.repo_pr_history.open.exhausted = true;
             });
             runtime.frame(1.0 / 60.0);
-            assert_eq!(
-                element_text(&runtime, "repo-pr-open-end").as_deref(),
-                Some("End of open pull requests"),
-                "{size:?}"
-            );
+            assert!(runtime.find("repo-pr-open-footer").is_none(), "{size:?}");
+            assert!(runtime.find("repo-pr-open-end").is_none(), "{size:?}");
+            assert!(runtime.find("repo-pr-open-load").is_none(), "{size:?}");
         }
     }
     #[test]
@@ -7167,27 +7180,24 @@ mod tests {
                 "repo-merged-pr-31893",
                 "repo-merged-pr-31812",
                 "repo-abandoned-pr-31842",
-                "repo-pr-open-footer",
-                "repo-pr-open-load",
             ] {
                 assert!(runtime.find(key).is_some(), "missing {key} at {size:?}");
             }
             assert!(
                 runtime.find("repo-pr-history-end").is_none(),
-                "end of repository history stays suppressed while open pages remain at {size:?}"
+                "exhausted history has no end footer at {size:?}"
             );
             assert!(
                 runtime.find("repo-pr-history-footer").is_none(),
-                "exhausted closed tracks add no contradictory end footer at {size:?}"
+                "exhausted closed tracks add no footer at {size:?}"
             );
-            let open_row = keyed_rect(&runtime, "repo-open-pr-31915");
-            let open_footer = keyed_rect(&runtime, "repo-pr-open-footer");
-            let merged_row = keyed_rect(&runtime, "repo-merged-pr-31893");
             assert!(
-                open_footer[1] >= open_row[1] + open_row[3] - 0.5
-                    && open_footer[1] + open_footer[3] <= merged_row[1] + 0.5,
-                "the open load footer sits under the open rows, before closed history at {size:?}: \
-                 open={open_row:?} footer={open_footer:?} merged={merged_row:?}"
+                runtime.find("repo-pr-open-footer").is_none(),
+                "idle open track has no footer at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-pr-open-load").is_none(),
+                "no load-more button remains at {size:?}"
             );
             let repo = runtime
                 .state
@@ -33042,8 +33052,12 @@ mod tests {
                 "the flat workspace tabs sit above the History toolbar at {size:?}: {strip:?} vs {toolbar:?}"
             );
             assert!(
-                runtime.find("repo-commits-end").is_some(),
-                "the bounded fixture history reports its end at {size:?}"
+                runtime.find("repo-commits-end").is_none(),
+                "exhausted history has no end text at {size:?}"
+            );
+            assert!(
+                runtime.find("repo-commits-load-older").is_none(),
+                "{size:?}"
             );
 
             let repo = runtime.state.selected_repo_ref().expect("repo").clone();
@@ -35051,7 +35065,8 @@ mod tests {
                     "{key} stays inside the result pane at {size:?}: {rect:?} vs {results:?}"
                 );
             }
-            assert!(runtime.find("repo-code-end").is_some());
+            assert!(runtime.find("repo-code-end").is_none());
+            assert!(runtime.find("repo-code-load-more").is_none());
             assert!(
                 runtime.find("repo-code-results-scroll").is_some(),
                 "the list owns its own viewport at {size:?}"
@@ -47626,55 +47641,57 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
     fn repository_pr_queue_uses_one_footer_policy() {
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
             let mut runtime = render_sized(fixtures::repository_prs_history, size);
-            assert!(runtime.find("repo-pr-open-load").is_some(), "{size:?}");
-            assert!(
-                runtime.find("repo-pr-history-end").is_none(),
-                "{size:?} history end is suppressed while open pages can still load"
-            );
-            assert!(runtime.find("repo-pr-history-footer").is_none(), "{size:?}");
-            let open_row = keyed_rect(&runtime, "repo-open-pr-31915");
-            let open_footer = keyed_rect(&runtime, "repo-pr-open-footer");
-            let merged_row = keyed_rect(&runtime, "repo-merged-pr-31893");
-            assert!(
-                open_footer[1] >= open_row[1] + open_row[3] - 0.5
-                    && open_footer[1] + open_footer[3] <= merged_row[1] + 0.5,
-                "{size:?} open load action sits under open rows and before closed history"
-            );
+            for key in [
+                "repo-pr-open-load",
+                "repo-pr-history-load",
+                "repo-pr-open-end",
+                "repo-pr-history-end",
+                "repo-pr-open-footer",
+                "repo-pr-history-footer",
+            ] {
+                assert!(
+                    runtime.find(key).is_none(),
+                    "{size:?} missing absence for {key}"
+                );
+            }
 
-            runtime.update(|state, _| state.repo_pr_history.open.exhausted = true);
+            runtime.update(|state, _| {
+                state.repo_pr_history.open.exhausted = true;
+                state.repo_pr_history.open.loading = true;
+            });
             runtime.frame(1.0 / 60.0);
-            assert_eq!(
-                element_text(&runtime, "repo-pr-open-end").as_deref(),
-                Some("End of open pull requests"),
-                "{size:?}"
+            assert!(
+                runtime.find("repo-pr-open-footer").is_some(),
+                "{size:?} loading open track shows a subtle footer"
             );
             assert_eq!(
-                element_text(&runtime, "repo-pr-history-end").as_deref(),
-                Some("End of repository history"),
-                "{size:?} fully exhausted queue shows the history end once"
+                element_text(&runtime, "repo-pr-open-loading").as_deref(),
+                Some("Loading more open pull requests…"),
+                "{size:?}"
             );
             assert!(
                 text_in_keyed_row(&runtime, "All 4", "repo-pr-filter-all"),
                 "{size:?} exhausted counts drop the trailing plus"
             );
-            let history_footer = keyed_rect(&runtime, "repo-pr-history-footer");
-            let last_row = keyed_rect(&runtime, "repo-abandoned-pr-31842");
-            assert!(
-                history_footer[1] >= last_row[1] + last_row[3] - 0.5,
-                "{size:?} the history footer stays under closed history"
-            );
 
             runtime.update(|state, _| {
-                state.repo_pr_history.open.exhausted = false;
+                state.repo_pr_history.open.loading = false;
+                state.repo_pr_history.open.error = Some("open page failed".into());
+            });
+            runtime.frame(1.0 / 60.0);
+            assert!(runtime.find("repo-pr-open-error").is_some(), "{size:?}");
+            assert!(runtime.find("repo-pr-open-retry").is_some(), "{size:?}");
+            assert!(runtime.find("repo-pr-open-load").is_none(), "{size:?}");
+
+            runtime.update(|state, _| {
+                state.repo_pr_history.open.error = None;
+                state.repo_pr_history.open.loading = false;
                 state.set_repo_pr_filter(state::RepoPrFilter::Abandoned);
             });
             runtime.frame(1.0 / 60.0);
-            assert_eq!(
-                element_text(&runtime, "repo-pr-history-end").as_deref(),
-                Some("End of repository history"),
-                "{size:?} closed-only filters keep their own history end"
-            );
             assert!(runtime.find("repo-pr-open-footer").is_none(), "{size:?}");
+            assert!(runtime.find("repo-pr-history-footer").is_none(), "{size:?}");
+            assert!(runtime.find("repo-pr-history-end").is_none(), "{size:?}");
         }
     }
 
@@ -51184,5 +51201,910 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         assert!(toast.find("toast-message").is_some());
         assert!(toast.find("toast-undo").is_some());
         assert!(toast.find("toast-close").is_some());
+    }
+
+    fn arm_near_bottom(watch: &crate::scroll_load::AutoLoadScroll) {
+        let mut pos = rune::ScrollPos::default();
+        pos.max = [0.0, 100.0];
+        pos.source = rune::ScrollSource::Direct;
+        watch.watch(crate::scroll_load::LOAD_MORE_MARGIN)(pos);
+    }
+    fn wheel_key_down(runtime: &mut Runtime<State>, key: &str) {
+        let rect = keyed_rect(runtime, key);
+        let (x, y) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        for _ in 0..5 {
+            runtime.wheel(x, y, -1_200.0);
+            for _ in 0..6 {
+                runtime.frame(1.0 / 60.0);
+            }
+        }
+        runtime.frame(1.0 / 60.0);
+    }
+    #[test]
+    fn lazy_global_inbox_tracks_auto_load_on_scroll_and_keyboard() {
+        // Open view: a tall list stays idle until the page scroller nears its bottom.
+        let mut open = render(fixtures::pull_requests_inbox);
+        let base = historical_open_pr(&open.state);
+        let rows: Vec<crate::model::PullRequest> = (0..18)
+            .map(|index| {
+                let mut pr = base.clone();
+                pr.id = 33_000 + index;
+                pr.title = format!("feat: active page row {index}");
+                pr.source = format!("feat/active-page-{index}");
+                pr
+            })
+            .collect();
+        open.update(|s, _| {
+            s.pr_view = state::PrView::Open;
+            s.backend = None;
+            s.pr_inbox_scroll.reset();
+            s.pr_inbox_open = state::PrInboxOpen {
+                scope: "test".into(),
+                rows,
+                page: 2,
+                ..state::PrInboxOpen::default()
+            };
+        });
+        open.frame(1.0 / 60.0);
+        for _ in 0..4 {
+            open.frame(1.0 / 60.0);
+        }
+        assert!(
+            open.state.pr_inbox_open.error.is_none(),
+            "top of a tall open list does not load"
+        );
+        assert!(open.state.shared.drain().is_empty());
+        wheel_key_down(&mut open, "page-scroll");
+        assert!(
+            open.state.pr_inbox_open.error.is_some(),
+            "near-bottom scroll starts the next open page"
+        );
+
+        // Abandoned view shares the same page-scroller mechanism.
+        let mut abandoned = render(fixtures::pull_requests_inbox);
+        let abandoned_base = abandoned
+            .state
+            .pr_inbox_abandoned
+            .rows
+            .first()
+            .cloned()
+            .expect("fixture abandoned row");
+        let rows: Vec<crate::model::PullRequest> = (0..18)
+            .map(|index| {
+                let mut pr = abandoned_base.clone();
+                pr.id = 34_000 + index;
+                pr.title = format!("fix: abandoned page row {index}");
+                pr.source = format!("fix/abandoned-page-{index}");
+                pr
+            })
+            .collect();
+        abandoned.update(|s, _| {
+            s.pr_view = state::PrView::Abandoned;
+            s.backend = None;
+            s.pr_inbox_scroll.reset();
+            s.pr_inbox_abandoned = state::PrInboxAbandoned {
+                scope: "test".into(),
+                rows,
+                page: 2,
+                ..state::PrInboxAbandoned::default()
+            };
+        });
+        abandoned.frame(1.0 / 60.0);
+        for _ in 0..4 {
+            abandoned.frame(1.0 / 60.0);
+        }
+        assert!(
+            abandoned.state.pr_inbox_abandoned.error.is_none(),
+            "top of a tall abandoned list does not load"
+        );
+        wheel_key_down(&mut abandoned, "page-scroll");
+        assert!(
+            abandoned.state.pr_inbox_abandoned.error.is_some(),
+            "near-bottom scroll starts the next abandoned page"
+        );
+
+        // Keyboard navigation to the last rows starts the next merged page without scrolling.
+        let mut keys = render(fixtures::pull_requests_inbox);
+        let base = historical_pr(&keys.state);
+        let rows: Vec<crate::model::PullRequest> = (0..18)
+            .map(|index| {
+                let mut pr = base.clone();
+                pr.id = 35_000 + index;
+                pr.title = format!("feat: keyboard merged row {index}");
+                pr.source = format!("feat/keyboard-merged-{index}");
+                pr
+            })
+            .collect();
+        keys.update(|s, _| {
+            s.pr_view = state::PrView::Merged;
+            s.backend = None;
+            s.pr_inbox_scroll.reset();
+            s.pr_cursor = None;
+            s.pr_inbox_history = state::PrInboxHistory {
+                scope: "test".into(),
+                rows,
+                page: 2,
+                ..state::PrInboxHistory::default()
+            };
+        });
+        keys.frame(1.0 / 60.0);
+        let row_count = ui::prs::visible_prs(&keys.state).len();
+        assert!(row_count >= 18);
+        for _ in 0..row_count.saturating_sub(4) {
+            press(&mut keys, alt_arrow(rune::Key::Down));
+        }
+        assert!(
+            keys.state.pr_inbox_history.error.is_none(),
+            "rows above the near-end threshold do not fetch"
+        );
+        for _ in 0..4 {
+            press(&mut keys, alt_arrow(rune::Key::Down));
+        }
+        assert!(
+            keys.state.pr_inbox_history.error.is_some(),
+            "moving the cursor near the last row starts the next page"
+        );
+    }
+    #[test]
+    fn lazy_global_inbox_scroll_guards_respect_loading_error_exhausted_and_focus() {
+        let mut state = State::init();
+        fixtures::pull_requests_inbox(&mut state);
+        state.screen = Screen::PullRequests;
+        state.pr_view = state::PrView::Merged;
+        state.backend = None;
+        state.search.focused = false;
+        state.pr_inbox_history = state::PrInboxHistory {
+            scope: "test".into(),
+            page: 2,
+            rows: vec![historical_pr(&state)],
+            ..state::PrInboxHistory::default()
+        };
+
+        arm_near_bottom(&state.pr_inbox_scroll);
+        assert!(!state.pr_inbox_scroll_tail(true));
+        assert!(
+            !state.pr_inbox_scroll_tail(false) && state.pr_inbox_history.error.is_none(),
+            "a far report disarms the armed near-bottom scroll"
+        );
+
+        state.pr_inbox_history.loading = true;
+        arm_near_bottom(&state.pr_inbox_scroll);
+        assert!(!state.pr_inbox_scroll_tail(false));
+        assert!(state.pr_inbox_history.loading);
+        assert!(state.pr_inbox_history.error.is_none());
+
+        state.pr_inbox_history.loading = false;
+        state.pr_inbox_history.exhausted = true;
+        arm_near_bottom(&state.pr_inbox_scroll);
+        assert!(!state.pr_inbox_scroll_tail(false));
+        assert!(state.pr_inbox_history.error.is_none());
+
+        state.pr_inbox_history.exhausted = false;
+        state.pr_inbox_history.error = Some("previous failure".into());
+        arm_near_bottom(&state.pr_inbox_scroll);
+        assert!(!state.pr_inbox_scroll_tail(false));
+        assert_eq!(
+            state.pr_inbox_history.error.as_deref(),
+            Some("previous failure"),
+            "an error blocks automatic retries until Retry is pressed"
+        );
+
+        state.pr_inbox_history.error = None;
+        state.search.focused = true;
+        arm_near_bottom(&state.pr_inbox_scroll);
+        assert!(!state.pr_inbox_scroll_tail(false));
+        assert!(state.pr_inbox_history.error.is_none());
+        assert!(state.shared.drain().is_empty());
+
+        state.search.focused = false;
+        arm_near_bottom(&state.pr_inbox_scroll);
+        assert!(state.pr_inbox_scroll_tail(false));
+        assert!(state.pr_inbox_history.error.is_some());
+    }
+    #[test]
+    fn lazy_repository_pr_queue_auto_loads_on_scroll_keyboard_and_guards() {
+        // History track scrolls near the bottom and preserves its rows when the page fails.
+        let mut history = render(fixtures::repository_prs_history);
+        let repo = history
+            .state
+            .selected_repo_ref()
+            .cloned()
+            .expect("selected repo");
+        let base = history
+            .state
+            .repo_pr_rows_for_view(&repo, state::RepoPrStatus::Merged)[0]
+            .clone();
+        let rows: Vec<crate::model::PullRequest> = (0..18)
+            .map(|index| {
+                let mut pr = base.clone();
+                pr.id = 36_000 + index;
+                pr.title = format!("feat: older repository merged row {index}");
+                pr.source = format!("feat/older-repo-merged-{index}");
+                pr
+            })
+            .collect();
+        history.update(|s, _| {
+            s.backend = None;
+            s.repo_pr_scroll.reset();
+            s.close_pr();
+            s.repo_pr_filter = state::RepoPrFilter::All;
+            s.repo_pr_history.open.exhausted = true;
+            s.repo_pr_history.open.loaded = true;
+            s.repo_pr_history.merged = state::RepoPrHistoryTrack {
+                rows: rows.clone(),
+                loaded: true,
+                page: 2,
+                ..state::RepoPrHistoryTrack::default()
+            };
+            s.repo_pr_history.abandoned.exhausted = true;
+        });
+        history.frame(1.0 / 60.0);
+        for _ in 0..5 {
+            history.frame(1.0 / 60.0);
+        }
+        assert!(history.state.repo_pr_history.merged.error.is_none());
+        assert!(history.state.shared.drain().is_empty());
+        wheel_key_down(&mut history, "repo-pr-scroll");
+        assert!(history.state.repo_pr_history.merged.error.is_some());
+        assert_eq!(history.state.repo_pr_history.merged.rows.len(), 18);
+        history.frame(1.0 / 60.0);
+        assert!(history.find("repo-pr-history-error").is_some());
+        assert!(history.find("repo-pr-history-retry").is_some());
+
+        // Open track scrolls near the bottom.
+        let mut open = render(fixtures::repository_prs_history);
+        let repo = open
+            .state
+            .selected_repo_ref()
+            .cloned()
+            .expect("selected repo");
+        let base_open = open
+            .state
+            .repo_pr_rows_for_view(&repo, state::RepoPrStatus::Open)[0]
+            .clone();
+        let open_rows: Vec<crate::model::PullRequest> = (0..18)
+            .map(|index| {
+                let mut pr = base_open.clone();
+                pr.id = 37_000 + index;
+                pr.title = format!("fix: older repository open row {index}");
+                pr.source = format!("fix/older-repo-open-{index}");
+                pr
+            })
+            .collect();
+        open.update(|s, _| {
+            s.backend = None;
+            s.repo_pr_scroll.reset();
+            s.close_pr();
+            s.repo_pr_filter = state::RepoPrFilter::Open;
+            s.repo_pr_history.open = state::RepoPrHistoryTrack {
+                rows: open_rows,
+                loaded: true,
+                page: 2,
+                ..state::RepoPrHistoryTrack::default()
+            };
+        });
+        open.frame(1.0 / 60.0);
+        wheel_key_down(&mut open, "repo-pr-scroll");
+        assert!(open.state.repo_pr_history.open.error.is_some());
+        assert_eq!(open.state.repo_pr_history.open.rows.len(), 18);
+        open.frame(1.0 / 60.0);
+        assert!(open.find("repo-pr-open-error").is_some());
+        assert!(open.find("repo-pr-open-retry").is_some());
+
+        // Keyboard stepping to the near-end row starts the next page.
+        let mut keys = render(fixtures::repository_prs_history);
+        keys.update(|s, _| {
+            s.backend = None;
+            s.repo_pr_scroll.reset();
+            s.close_pr();
+        });
+        keys.frame(1.0 / 60.0);
+        press(&mut keys, alt_arrow(rune::Key::Down));
+        press(&mut keys, alt_arrow(rune::Key::Down));
+        assert!(
+            keys.state.repo_pr_history.open.error.is_some(),
+            "keyboard navigation near the queue end requests the next page"
+        );
+
+        // State guards: loading, error, exhausted and far reports block duplicate work.
+        let mut state = State::init();
+        fixtures::repository_prs_history(&mut state);
+        state.backend = None;
+        let repo = state.selected_repo_ref().cloned().expect("repo");
+        state.repo_pr_filter = state::RepoPrFilter::Open;
+        state.repo_pr_history.open.loading = true;
+        arm_near_bottom(&state.repo_pr_scroll);
+        assert!(!state.repo_pr_scroll_tail(&repo, false));
+        assert!(state.repo_pr_history.open.loading);
+        assert!(state.repo_pr_history.open.error.is_none());
+
+        state.repo_pr_history.open.loading = false;
+        state.repo_pr_history.open.exhausted = true;
+        arm_near_bottom(&state.repo_pr_scroll);
+        assert!(!state.repo_pr_scroll_tail(&repo, false));
+        assert!(state.repo_pr_history.open.error.is_none());
+
+        state.repo_pr_history.open.exhausted = false;
+        state.repo_pr_history.open.error = Some("previous failure".into());
+        arm_near_bottom(&state.repo_pr_scroll);
+        assert!(!state.repo_pr_scroll_tail(&repo, false));
+        assert_eq!(
+            state.repo_pr_history.open.error.as_deref(),
+            Some("previous failure")
+        );
+
+        state.repo_pr_history.open.error = None;
+        arm_near_bottom(&state.repo_pr_scroll);
+        assert!(!state.repo_pr_scroll_tail(&repo, true));
+        assert!(!state.repo_pr_scroll_tail(&repo, false));
+        assert!(state.repo_pr_history.open.error.is_none());
+        let rows = state.repo_pr_history.open.rows.len();
+        assert!(!state.repo_pr_history.open.loading);
+        assert_eq!(state.repo_pr_history.open.rows.len(), rows);
+    }
+    #[test]
+    fn lazy_repository_commits_auto_load_on_scroll_keyboard_and_guards() {
+        fn tall_commits(runtime: &mut Runtime<State>) -> crate::model::Repo {
+            let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+            let state = runtime
+                .state
+                .repo_commits
+                .get_mut(&repo.key())
+                .expect("commits state");
+            let base = state.commits[0].clone();
+            state.commits = (0..50)
+                .map(|index| {
+                    let mut commit = base.clone();
+                    commit.id = format!("{:040x}", index + 1);
+                    commit.message = format!("test: older commit page {index}");
+                    commit
+                })
+                .collect();
+            state.loaded = true;
+            state.exhausted = false;
+            state.loading = false;
+            state.error = None;
+            state.next_skip = 50;
+            state.scroll.reset();
+            repo
+        }
+        let mut runtime = render(fixtures::repository_commits);
+        runtime.update(|s, _| s.backend = None);
+        let repo = tall_commits(&mut runtime);
+        runtime.frame(1.0 / 60.0);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let commits = runtime.state.repo_commits(&repo).expect("commits");
+        assert!(commits.error.is_none());
+        assert!(runtime.state.shared.drain().is_empty());
+        assert!(runtime.find("repo-commits-end").is_none());
+        assert!(runtime.find("repo-commits-load-older").is_none());
+        wheel_key_down(&mut runtime, "repo-commits-list-scroll");
+        let commits = runtime.state.repo_commits(&repo).expect("commits");
+        assert!(commits.error.is_some());
+        assert_eq!(commits.commits.len(), 50, "failed next page keeps rows");
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("repo-commits-older-error").is_some());
+        assert!(runtime.find("repo-commits-older-retry").is_some());
+
+        runtime.update(|s, _| {
+            let commits = s.repo_commits.get_mut(&repo.key()).expect("commits");
+            commits.error = None;
+            commits.loading = true;
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("repo-commits-loading-more").is_some());
+        assert_eq!(
+            element_text(&runtime, "repo-commits-loading-more").as_deref(),
+            None,
+            "loading row is a spinner and text child"
+        );
+
+        // Keyboard navigation to the last rows starts the next page without scrolling.
+        let mut keys = render(fixtures::repository_commits);
+        keys.update(|s, _| {
+            s.backend = None;
+            let state = s.repo_commits.values_mut().next().expect("commits");
+            let base = state.commits[0].clone();
+            state.commits = (0..12)
+                .map(|index| {
+                    let mut commit = base.clone();
+                    commit.id = format!("{:040x}", index + 1);
+                    commit.message = format!("test: keyboard commit {index}");
+                    commit
+                })
+                .collect();
+            state.loaded = true;
+            state.exhausted = false;
+            state.loading = false;
+            state.error = None;
+            state.next_skip = 12;
+            state.selected = Some(format!("{:040x}", 1));
+            state.scroll.reset();
+        });
+        keys.frame(1.0 / 60.0);
+        click(&mut keys, &format!("repo-commit-{:040x}", 1));
+        for _ in 0..3 {
+            press(&mut keys, plain_key(rune::Key::Down));
+        }
+        let state = keys.state.repo_commits.values().next().expect("commits");
+        assert!(state.error.is_none(), "early cursor rows do not fetch");
+        for _ in 0..6 {
+            press(&mut keys, plain_key(rune::Key::Down));
+        }
+        let state = keys.state.repo_commits.values().next().expect("commits");
+        assert!(
+            state.error.is_some(),
+            "no-scroll keyboard end triggers load"
+        );
+
+        // State guards.
+        let mut state = State::init();
+        fixtures::repository_commits(&mut state);
+        state.backend = None;
+        let repo = state.selected_repo_ref().cloned().expect("repo");
+        let setup = |state: &mut State| {
+            let commits = state.repo_commits.get_mut(&repo.key()).expect("commits");
+            commits.loaded = true;
+            commits.exhausted = false;
+            commits.loading = false;
+            commits.error = None;
+            commits.next_skip = 50;
+            commits.scroll.reset();
+        };
+        setup(&mut state);
+        state.repo_commits.get_mut(&repo.key()).unwrap().loading = true;
+        arm_near_bottom(&state.repo_commits.get(&repo.key()).unwrap().scroll);
+        assert!(!state.repo_commits_scroll_tail(&repo, false));
+        assert!(state.repo_commits.get(&repo.key()).unwrap().loading);
+
+        setup(&mut state);
+        state.repo_commits.get_mut(&repo.key()).unwrap().exhausted = true;
+        arm_near_bottom(&state.repo_commits.get(&repo.key()).unwrap().scroll);
+        assert!(!state.repo_commits_scroll_tail(&repo, false));
+        assert!(state.repo_commits.get(&repo.key()).unwrap().error.is_none());
+
+        setup(&mut state);
+        state.repo_commits.get_mut(&repo.key()).unwrap().error = Some("old error".into());
+        arm_near_bottom(&state.repo_commits.get(&repo.key()).unwrap().scroll);
+        assert!(!state.repo_commits_scroll_tail(&repo, false));
+        assert_eq!(
+            state
+                .repo_commits
+                .get(&repo.key())
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("old error")
+        );
+
+        setup(&mut state);
+        arm_near_bottom(&state.repo_commits.get(&repo.key()).unwrap().scroll);
+        assert!(!state.repo_commits_scroll_tail(&repo, true));
+        assert!(!state.repo_commits_scroll_tail(&repo, false));
+        assert!(state.repo_commits.get(&repo.key()).unwrap().error.is_none());
+    }
+    #[test]
+    fn lazy_code_search_auto_loads_on_scroll_keeps_rows_and_guards() {
+        let mut runtime = render(fixtures::repository_code_search);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        runtime.update(|s, _| {
+            s.backend = None;
+            let code = s.repo_code_search.get_mut(&repo.key()).expect("code");
+            let base = code.results[0].clone();
+            code.results = (0..40)
+                .map(|index| {
+                    let mut item = base.clone();
+                    item.path = format!("/src/Catalog/Result{index}.cs");
+                    item.name = format!("Result{index}.cs");
+                    item
+                })
+                .collect();
+            code.loaded = true;
+            code.exhausted = false;
+            code.loading = false;
+            code.error = None;
+            code.next_skip = 50;
+            code.total = 90;
+            code.scroll.reset();
+        });
+        runtime.frame(1.0 / 60.0);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let code = runtime.state.repo_code_search(&repo).expect("code");
+        assert!(code.error.is_none());
+        assert!(runtime.state.shared.drain().is_empty());
+        assert!(runtime.find("repo-code-end").is_none());
+        assert!(runtime.find("repo-code-load-more").is_none());
+        wheel_key_down(&mut runtime, "repo-code-results-scroll");
+        let code = runtime.state.repo_code_search(&repo).expect("code");
+        assert!(code.error.is_some());
+        assert_eq!(code.results.len(), 40, "failed next page keeps results");
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("repo-code-load-error").is_some());
+        assert!(runtime.find("repo-code-retry").is_some());
+        assert!(
+            runtime
+                .find("repo-code-match-/src/Catalog/Result0.cs")
+                .is_some(),
+            "existing results stay visible beside the retry row"
+        );
+
+        runtime.update(|s, _| {
+            let code = s.repo_code_search.get_mut(&repo.key()).expect("code");
+            code.error = None;
+            code.loading = true;
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("repo-code-loading-more").is_some());
+        assert!(runtime.find("repo-code-retry").is_none());
+
+        // Query and ref resets disarm stale geometry and clear the failure for a fresh search.
+        runtime.update(|s, _| {
+            let code = s.repo_code_search.get_mut(&repo.key()).expect("code");
+            code.query = rune::TextEdit::new("heal");
+            s.update_repo_code_search(&repo);
+        });
+        let code = runtime.state.repo_code_search(&repo).expect("code");
+        assert!(code.due.is_some() && code.results.is_empty());
+        assert!(!code.error.is_some());
+
+        // State guards.
+        let mut state = State::init();
+        fixtures::repository_code_search(&mut state);
+        state.backend = None;
+        let repo = state.selected_repo_ref().cloned().expect("repo");
+        let setup = |state: &mut State| {
+            let code = state.repo_code_search.get_mut(&repo.key()).expect("code");
+            code.loaded = true;
+            code.exhausted = false;
+            code.loading = false;
+            code.error = None;
+            code.unavailable = false;
+            code.results = vec![crate::explorer::RepoCodeMatch {
+                path: "/src/a.cs".into(),
+                name: "a.cs".into(),
+                ..Default::default()
+            }];
+            code.next_skip = 50;
+            code.scroll.reset();
+        };
+        setup(&mut state);
+        state.repo_code_search.get_mut(&repo.key()).unwrap().loading = true;
+        arm_near_bottom(&state.repo_code_search.get(&repo.key()).unwrap().scroll);
+        assert!(!state.repo_code_search_scroll_tail(&repo, false));
+        assert!(state.repo_code_search.get(&repo.key()).unwrap().loading);
+
+        setup(&mut state);
+        state
+            .repo_code_search
+            .get_mut(&repo.key())
+            .unwrap()
+            .exhausted = true;
+        arm_near_bottom(&state.repo_code_search.get(&repo.key()).unwrap().scroll);
+        assert!(!state.repo_code_search_scroll_tail(&repo, false));
+        assert!(
+            state
+                .repo_code_search
+                .get(&repo.key())
+                .unwrap()
+                .error
+                .is_none()
+        );
+
+        setup(&mut state);
+        state.repo_code_search.get_mut(&repo.key()).unwrap().error = Some("old error".into());
+        arm_near_bottom(&state.repo_code_search.get(&repo.key()).unwrap().scroll);
+        assert!(!state.repo_code_search_scroll_tail(&repo, false));
+        assert_eq!(
+            state
+                .repo_code_search
+                .get(&repo.key())
+                .unwrap()
+                .error
+                .as_deref(),
+            Some("old error")
+        );
+
+        setup(&mut state);
+        arm_near_bottom(&state.repo_code_search.get(&repo.key()).unwrap().scroll);
+        assert!(!state.repo_code_search_scroll_tail(&repo, true));
+        assert!(!state.repo_code_search_scroll_tail(&repo, false));
+        assert!(
+            state
+                .repo_code_search
+                .get(&repo.key())
+                .unwrap()
+                .error
+                .is_none()
+        );
+    }
+    #[test]
+    fn lazy_branch_stats_auto_loads_on_scroll_and_has_no_load_more_footer() {
+        let runtime = render_sized(fixtures::repository_branches, (1360.0, 860.0));
+        for key in [
+            "repo-branches-load-more",
+            "repo-branches-stats-footer",
+            "repo-branches-stats-unavailable",
+        ] {
+            assert!(
+                runtime.find(key).is_none(),
+                "{key} is absent when exhausted"
+            );
+        }
+        assert!(!has_text_containing(&runtime, "Load more branch stats"));
+
+        let mut runtime = render(fixtures::repository_branches);
+        let repo = runtime.state.selected_repo_ref().expect("repo").clone();
+        runtime.update(|s, _| {
+            s.backend = None;
+            let state = s
+                .repo_branch_lists
+                .get_mut(&crate::state::branch_key(
+                    &repo.org_url,
+                    &repo.project,
+                    &repo.name,
+                ))
+                .expect("branch list");
+            let mut branches: Vec<String> = (0..30)
+                .map(|index| format!("feature/stats-page-{index:02}"))
+                .collect();
+            branches.extend(state.branches.clone());
+            state.branches = branches;
+            state.stats_cursor = state.stats.len();
+            state.stats_target = state.stats.len();
+            state.stats_in_flight.clear();
+            state.stats_failed.clear();
+            state.stats_unavailable = false;
+            state.auto_load_stats = false;
+            state.scroll.reset();
+        });
+        runtime.frame(1.0 / 60.0);
+        for _ in 0..5 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let state = runtime
+            .state
+            .repo_branch_lists
+            .values()
+            .next()
+            .expect("branch list");
+        let target_before = state.stats_target;
+        assert!(state.stats_failed.is_empty());
+        assert!(!state.auto_load_stats);
+        wheel_key_down(&mut runtime, "repo-branches-scroll");
+        let state = runtime
+            .state
+            .repo_branch_lists
+            .values()
+            .next()
+            .expect("branch list");
+        assert!(state.stats_target > target_before);
+        assert!(!state.stats_failed.is_empty() || state.stats_unavailable);
+        assert!(!state.scroll.take_armed());
+        assert!(runtime.find("repo-branches-load-more").is_none());
+
+        // Unavailable notice remains informational, not a load-more control.
+        runtime.update(|s, _| {
+            let state = s
+                .repo_branch_lists
+                .values_mut()
+                .next()
+                .expect("branch list");
+            state.stats_unavailable = true;
+            state.auto_load_stats = true;
+        });
+        runtime.frame(1.0 / 60.0);
+        assert!(runtime.find("repo-branches-stats-unavailable").is_some());
+        assert!(runtime.find("repo-branches-load-more").is_none());
+
+        // State guards: an in-flight request, unavailable endpoint and exhausted stats never start work.
+        let mut state = State::init();
+        fixtures::repository_branches(&mut state);
+        state.backend = None;
+        let repo = state.selected_repo_ref().cloned().expect("repo");
+        let key = crate::state::branch_key(&repo.org_url, &repo.project, &repo.name);
+        {
+            let branches = &mut state.repo_branch_lists.get_mut(&key).unwrap();
+            branches.branches = (0..30).map(|i| format!("feature/guard-{i}")).collect();
+            branches.stats_cursor = 0;
+            branches.stats_target = 12;
+            branches.stats_in_flight.insert("feature/guard-0".into());
+            branches.auto_load_stats = false;
+            branches.scroll.reset();
+        }
+        arm_near_bottom(&state.repo_branch_lists.get(&key).unwrap().scroll);
+        assert!(!state.repo_branches_scroll_tail(&repo, false));
+        assert_eq!(
+            state.repo_branch_lists.get(&key).unwrap().stats_target,
+            12,
+            "in-flight stats keep the next batch from duplicating work"
+        );
+
+        let mut state2 = State::init();
+        fixtures::repository_branches(&mut state2);
+        state2.backend = None;
+        let repo2 = state2.selected_repo_ref().cloned().expect("repo");
+        let key2 = crate::state::branch_key(&repo2.org_url, &repo2.project, &repo2.name);
+        arm_near_bottom(&state2.repo_branch_lists.get(&key2).unwrap().scroll);
+        assert!(!state2.repo_branches_scroll_tail(&repo2, false));
+        assert!(
+            state2
+                .repo_branch_lists
+                .get(&key2)
+                .unwrap()
+                .stats_failed
+                .is_empty()
+        );
+    }
+    #[test]
+    fn lazy_lists_never_fetch_before_scroll_or_from_initial_frames() {
+        // Global inbox merged/open/abandoned each have a next page but the page is at the top.
+        for view in [
+            state::PrView::Merged,
+            state::PrView::Open,
+            state::PrView::Abandoned,
+        ] {
+            let mut runtime = render(fixtures::pull_requests_inbox);
+            runtime.update(|s, _| {
+                s.pr_view = view;
+                s.backend = None;
+                s.pr_inbox_scroll.reset();
+            });
+            runtime.frame(1.0 / 60.0);
+            settle(&mut runtime);
+            let idle = match view {
+                state::PrView::Merged => {
+                    !runtime.state.pr_inbox_history.loading
+                        && runtime.state.pr_inbox_history.error.is_none()
+                }
+                state::PrView::Open => {
+                    !runtime.state.pr_inbox_open.loading
+                        && runtime.state.pr_inbox_open.error.is_none()
+                }
+                state::PrView::Abandoned => {
+                    !runtime.state.pr_inbox_abandoned.loading
+                        && runtime.state.pr_inbox_abandoned.error.is_none()
+                }
+            };
+            assert!(idle, "{view:?} renders and settles without starting a page");
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+
+        let runtime = render(fixtures::repository_prs);
+        let runtime = {
+            let mut runtime = runtime;
+            runtime.update(|s, _| {
+                s.backend = None;
+                s.close_pr();
+                s.repo_pr_filter = state::RepoPrFilter::Open;
+                s.repo_pr_scroll.reset();
+            });
+            settle(&mut runtime);
+            runtime
+        };
+        assert!(runtime.state.repo_pr_history.open.error.is_none());
+        assert!(runtime.state.shared.drain().is_empty());
+
+        let mut commits = render(fixtures::repository_commits);
+        commits.update(|s, _| {
+            s.backend = None;
+            let state = s.repo_commits.values_mut().next().expect("commits");
+            state.exhausted = false;
+            state.next_skip = 50;
+            state.scroll.reset();
+        });
+        settle(&mut commits);
+        assert!(
+            commits
+                .state
+                .repo_commits
+                .values()
+                .next()
+                .expect("commits")
+                .error
+                .is_none()
+        );
+        assert!(commits.state.shared.drain().is_empty());
+
+        let mut code = render(fixtures::repository_code_search);
+        code.update(|s, _| {
+            s.backend = None;
+            let code = s.repo_code_search.values_mut().next().expect("code");
+            code.exhausted = false;
+            code.next_skip = 50;
+            code.scroll.reset();
+        });
+        settle(&mut code);
+        assert!(
+            code.state
+                .repo_code_search
+                .values()
+                .next()
+                .expect("code")
+                .error
+                .is_none()
+        );
+
+        let mut branches = render(fixtures::repository_branches);
+        branches.update(|s, _| {
+            s.backend = None;
+            let state = s
+                .repo_branch_lists
+                .values_mut()
+                .next()
+                .expect("branch list");
+            state.branches = (0..30).map(|i| format!("feature/idle-{i}")).collect();
+            state.stats_cursor = 0;
+            state.stats_target = 12;
+            state.stats_in_flight.clear();
+            state.scroll.reset();
+        });
+        settle(&mut branches);
+        assert!(
+            branches
+                .state
+                .repo_branch_lists
+                .values()
+                .next()
+                .expect("branch list")
+                .stats_failed
+                .is_empty()
+        );
+    }
+    #[test]
+    fn lazy_footers_render_no_load_more_or_end_copy_in_any_scene() {
+        for (name, scene) in [
+            (
+                "pull-requests-inbox",
+                fixtures::pull_requests_inbox as fn(&mut State),
+            ),
+            ("pull-requests-history", fixtures::pull_requests_history),
+            ("repository-prs", fixtures::repository_prs),
+            ("repository-prs-history", fixtures::repository_prs_history),
+            ("repository-commits", fixtures::repository_commits),
+            ("repository-code-search", fixtures::repository_code_search),
+            ("repository-branches", fixtures::repository_branches),
+            ("repo-create-branch", fixtures::repo_create_branch),
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized(scene, size);
+                for element in runtime.elements() {
+                    let Some(text) = element.text.as_deref() else {
+                        continue;
+                    };
+                    for banned in ["Load more", "Load older", "End of ", "Current page"] {
+                        assert!(
+                            !text.contains(banned),
+                            "{name} {size:?} still renders removed footer copy {text:?}"
+                        );
+                    }
+                }
+                for key in [
+                    "pr-inbox-history-load",
+                    "pr-inbox-open-load",
+                    "pr-inbox-abandoned-load",
+                    "pr-inbox-history-end",
+                    "pr-inbox-open-end",
+                    "pr-inbox-abandoned-end",
+                    "repo-pr-open-load",
+                    "repo-pr-history-load",
+                    "repo-pr-open-end",
+                    "repo-pr-history-end",
+                    "repo-commits-load-older",
+                    "repo-commits-end",
+                    "repo-code-load-more",
+                    "repo-code-end",
+                    "repo-branches-load-more",
+                ] {
+                    assert!(
+                        runtime.find(key).is_none(),
+                        "{name} {size:?} still renders obsolete key {key}"
+                    );
+                }
+            }
+        }
     }
 }

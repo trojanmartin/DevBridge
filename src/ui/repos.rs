@@ -16,9 +16,9 @@ use super::ref_picker::ref_picker;
 use crate::diff::{self, FileContent};
 use crate::explorer::{
     CODE_SEARCH_MIN_QUERY_CHARS, CommitChangeKind, ExplorerRow, ExplorerRowStatus,
-    MAX_CODE_SEARCH_RESULTS, MAX_PREVIEW_LINES, RepoBranchesState, RepoBranchesTab, RepoCodeMatch,
-    RepoCodeSearchMode, RepoCodeSearchState, RepoCommit, RepoCommitChange, RepoCommitsState,
-    RepoExplorerState, RepoRef, RepoRefKind,
+    MAX_PREVIEW_LINES, RepoBranchesState, RepoBranchesTab, RepoCodeMatch, RepoCodeSearchMode,
+    RepoCodeSearchState, RepoCommit, RepoCommitChange, RepoCommitsState, RepoExplorerState,
+    RepoRef, RepoRefKind,
 };
 use crate::icons;
 use crate::model::{PullRequest, Repo, RepoTag, relative_time};
@@ -1148,7 +1148,9 @@ fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> E
                         ),
                 ),
         );
-    } else if let Some(error) = &state.error {
+    } else if state.results.is_empty()
+        && let Some(error) = &state.error
+    {
         let retry_repo = repo.clone();
         content = content.child(col().w_full().padding(12.0).child(error_banner(
             k,
@@ -1212,41 +1214,36 @@ fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> E
                             .color(k.c.text_faint),
                     ),
             );
-        } else if state.can_load_more() {
-            let more_repo = repo.clone();
+        } else if let Some(error) = &state.error {
+            let retry_repo = repo.clone();
             rows = rows.child(
-                row().w_full().px(8.0).py(6.0).child(
-                    Button::new("Load more results")
-                        .variant(ButtonVariant::Outline)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut State| s.load_more_repo_code_search(&more_repo))
-                        .build(k)
-                        .key("repo-code-load-more"),
-                ),
-            );
-        } else if state.exhausted {
-            let label = if state.local && state.results.len() >= MAX_CODE_SEARCH_RESULTS {
-                format!(
-                    "Showing the first {} matched files.",
-                    MAX_CODE_SEARCH_RESULTS
-                )
-            } else if state.total > state.results.len() {
-                format!(
-                    "Showing {} of {} matched files.",
-                    state.results.len(),
-                    state.total
-                )
-            } else {
-                "End of results.".to_string()
-            };
-            rows = rows.child(
-                text(label)
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .padding(10.0)
-                    .key("repo-code-end"),
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(7.0)
+                    .center_y()
+                    .key("repo-code-load-error")
+                    .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
+                    .child(
+                        text("Couldn't load more results.")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .grow(1.0)
+                            .help(error.clone()),
+                    )
+                    .child(
+                        Button::new("Retry")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| s.retry_repo_code_search(&retry_repo))
+                            .build(k)
+                            .key("repo-code-retry"),
+                    ),
             );
         }
+        let tail_repo = repo.clone();
+        let bottom_repo = repo.clone();
         content = content.child(
             col()
                 .w_full()
@@ -1254,6 +1251,14 @@ fn explorer_code_results(k: &Kit, repo: &Repo, state: &RepoCodeSearchState) -> E
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .scroll_edge_fade(10.0)
+                .on_scroll_offset(state.scroll.watch(crate::scroll_load::LOAD_MORE_MARGIN))
+                .on_scroll_tail_gap_if(
+                    crate::scroll_load::LOAD_MORE_MARGIN,
+                    move |s: &mut State, far| s.repo_code_search_scroll_tail(&tail_repo, far),
+                )
+                .on_at_bottom_if(move |s: &mut State, at| {
+                    at && s.repo_code_search_scroll_tail(&bottom_repo, false)
+                })
                 .child(rows)
                 .scroll_bar(k)
                 .key("repo-code-results-scroll"),
@@ -2703,7 +2708,9 @@ fn repo_commits_toolbar(
                 .height(26.0)
                 .plain()
                 .on_edit(move |s: &mut State| {
-                    &mut s.repo_commits.entry(repo_key.clone()).or_default().filter
+                    let state = s.repo_commits.entry(repo_key.clone()).or_default();
+                    state.scroll.disarm();
+                    &mut state.filter
                 })
                 .on_action(move |s: &mut State, _: &mut rune::Tx| {
                     s.clear_repo_commits_filter(&clear_repo);
@@ -2817,57 +2824,72 @@ fn repo_commits_list(s: &State, k: &Kit, repo: &Repo, state: &RepoCommitsState) 
         for commit in &rows {
             list = list.child(commit_row(s, k, repo, commit, state.selected.as_deref()));
         }
-        let mut footer = col().w_full().gap(6.0).padding(8.0);
-        if let Some(error) = state.error.as_deref() {
-            footer = footer.child(banner(
-                k,
-                Tone::Warning,
-                "Could not load older commits",
-                error,
-                None,
-            ));
+        let mut footer = None;
+        if state.loading {
+            footer = Some(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(7.0)
+                    .center_y()
+                    .key("repo-commits-loading-more")
+                    .child(Spinner::new().size(11.0).build(k))
+                    .child(
+                        text("Loading older commits…")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint),
+                    ),
+            );
+        } else if let Some(error) = state.error.as_deref() {
+            let retry_repo = repo.clone();
+            footer = Some(
+                row()
+                    .w_full()
+                    .px(10.0)
+                    .py(7.0)
+                    .gap(7.0)
+                    .center_y()
+                    .key("repo-commits-older-footer")
+                    .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
+                    .child(
+                        text("Couldn't load older commits.")
+                            .font(k.ty.small)
+                            .color(k.c.text_muted)
+                            .key("repo-commits-older-error")
+                            .help(error.to_string()),
+                    )
+                    .child(
+                        Button::new("Retry")
+                            .variant(ButtonVariant::Outline)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut State| s.load_repo_commits(&retry_repo, true))
+                            .build(k)
+                            .key("repo-commits-older-retry"),
+                    ),
+            );
         }
-        if state.exhausted {
-            footer = footer.child(
-                text("End of history.")
-                    .font(k.ty.small)
-                    .color(k.c.text_faint)
-                    .key("repo-commits-end"),
-            );
-        } else if state.commits.len() >= crate::explorer::MAX_COMMITS {
-            footer = footer.child(
-                text(format!(
-                    "Showing the first {} commits. Narrow the ref or file to see more.",
-                    crate::explorer::MAX_COMMITS
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .key("repo-commits-capped"),
-            );
-        } else if !state.loading {
-            footer = footer.child(
-                text_action(k, "Load older commits", k.c.text_accent, {
-                    let repo = repo.clone();
-                    move |s: &mut State| s.load_repo_commits(&repo, true)
-                })
-                .key("repo-commits-load-older")
-                .help("Load more commits")
-                .focusable(true)
-                .press_on_return()
-                .focus_fill(k.c.hover)
-                .no_focus_ring(),
-            );
-        }
-        col()
+        let tail_repo = repo.clone();
+        let bottom_repo = repo.clone();
+        let mut scroll = col()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(12.0)
-            .child(list)
-            .child(footer)
-            .scroll_bar(k)
-            .key("repo-commits-list-scroll")
+            .on_scroll_offset(state.scroll.watch(crate::scroll_load::LOAD_MORE_MARGIN))
+            .on_scroll_tail_gap_if(
+                crate::scroll_load::LOAD_MORE_MARGIN,
+                move |s: &mut State, far| s.repo_commits_scroll_tail(&tail_repo, far),
+            )
+            .on_at_bottom_if(move |s: &mut State, at| {
+                at && s.repo_commits_scroll_tail(&bottom_repo, false)
+            })
+            .child(list);
+        if let Some(footer) = footer {
+            scroll = scroll.child(footer);
+        }
+        scroll.scroll_bar(k).key("repo-commits-list-scroll")
     };
     pane = pane.child(el().w_full().grow(1.0).min_h(0.0).child(body));
     pane
@@ -2974,8 +2996,9 @@ fn commit_row(s: &State, k: &Kit, repo: &Repo, commit: &RepoCommit, selected: Op
     .on_press(move |s: &mut State| s.select_repo_commit(&repo, &id))
     .on_focus_change(move |s: &mut State, focused: bool, _: &mut rune::Tx| {
         if focused {
-            // Moving the cursor never fetches; the detail loads on Enter/click only.
-            s.ensure_repo_commits(&focus_repo).select(&focus_id);
+            // Moving the cursor never loads the detail; it may start the next older page near
+            // the end of the loaded rows.
+            s.note_repo_commit_focus(&focus_repo, &focus_id);
         }
     })
     .focusable(true)
@@ -3863,6 +3886,8 @@ fn repo_refs(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f3
     };
     body = body.child(repo_branches_toolbar(s, k, repo, state, compact));
     let height = repo_history_height(viewport_height);
+    let tail_repo = repo.clone();
+    let bottom_repo = repo.clone();
     body.child(
         col()
             .w_full()
@@ -3870,6 +3895,14 @@ fn repo_refs(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height: f3
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(14.0)
+            .on_scroll_offset(state.scroll.watch(crate::scroll_load::LOAD_MORE_MARGIN))
+            .on_scroll_tail_gap_if(
+                crate::scroll_load::LOAD_MORE_MARGIN,
+                move |s: &mut State, far| s.repo_branches_scroll_tail(&tail_repo, far),
+            )
+            .on_at_bottom_if(move |s: &mut State, at| {
+                at && s.repo_branches_scroll_tail(&bottom_repo, false)
+            })
             .child(branches_body(s, k, repo, state))
             .scroll_bar(k)
             .key("repo-branches-scroll"),
@@ -3905,7 +3938,7 @@ fn repo_branches_toolbar(
             },
         ));
     }
-    let loading = state.loading || state.tags_loading;
+    let loading = state.loading || state.tags_loading || !state.stats_in_flight.is_empty();
     let edit_repo = repo.clone();
     let clear_repo = repo.clone();
     let mut group = repo_source_bar(k)
@@ -3976,43 +4009,35 @@ fn repo_branches_toolbar(
         )
 }
 
-fn branches_stats_notice(k: &Kit, repo: &Repo, state: &RepoBranchesState) -> Option<El> {
-    if state.tab != RepoBranchesTab::Branches || state.branches.is_empty() {
+fn branches_stats_notice(k: &Kit, state: &RepoBranchesState) -> Option<El> {
+    if state.tab != RepoBranchesTab::Branches
+        || state.branches.is_empty()
+        || !state.stats_unavailable
+    {
         return None;
     }
-    let mut footer = row().w_full().gap(8.0).center_y().flex_wrap();
-    if state.stats_unavailable {
-        footer = footer.child(
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::INFO, 11.0).color(k.c.text_faint))
-                .child(
-                    text("Ahead/behind unavailable for this repository.")
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .wrap(),
-                )
-                .help("Branches still browse, copy and open.")
-                .key("repo-branches-stats-unavailable"),
-        );
-    } else if state.stats_remaining() > 0 && !state.loading {
-        footer = footer.child(
-            text_action(k, "Load more branch stats", k.c.text_accent, {
-                let repo = repo.clone();
-                move |s: &mut State| s.load_more_repo_branch_stats(&repo)
-            })
-            .key("repo-branches-load-more")
-            .help("Load ahead/behind for more branches")
-            .focusable(true)
-            .press_on_return()
-            .focus_fill(k.c.hover)
-            .no_focus_ring(),
-        );
-    } else {
-        return None;
-    }
-    Some(footer.key("repo-branches-stats-footer"))
+    Some(
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(icon(&icons::INFO, 11.0).color(k.c.text_faint))
+                    .child(
+                        text("Ahead/behind unavailable for this repository.")
+                            .font(k.ty.small)
+                            .color(k.c.text_faint)
+                            .wrap(),
+                    )
+                    .help("Branches still browse, copy and open.")
+                    .key("repo-branches-stats-unavailable"),
+            )
+            .key("repo-branches-stats-footer"),
+    )
 }
 
 fn branches_body(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState) -> El {
@@ -4077,7 +4102,7 @@ fn branches_body(s: &State, k: &Kit, repo: &Repo, state: &RepoBranchesState) -> 
                 .w_full()
                 .gap(4.0)
                 .child(list.key("repo-branches-list"));
-            if let Some(footer) = branches_stats_notice(k, repo, state) {
+            if let Some(footer) = branches_stats_notice(k, state) {
                 body = body.child(footer);
             }
             body
@@ -4797,7 +4822,10 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
             .height(30.0)
             .leading_icon(&icons::SEARCH)
             .clear_button()
-            .on_edit(|s: &mut State| &mut s.repo_pr_search)
+            .on_edit(|s: &mut State| {
+                s.repo_pr_scroll.disarm();
+                &mut s.repo_pr_search
+            })
             .build(k)
             .key("repo-pr-search"),
     );
@@ -4882,7 +4910,7 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
                 continue;
             }
             if !first {
-                list = list.child(divider(k));
+                list = list.child(divider(k).key(format!("repo-pr-divider-{}", status.slug())));
             }
             first = false;
             if !rows.is_empty() {
@@ -4897,16 +4925,27 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
                 .child(divider(k))
                 .child(repo_pr_history_loading_row(s, k));
         }
-        if let Some(footer) = repo_pr_history_footer(s, k, repo) {
+        if let Some(footer) = repo_pr_history_footer(s, k) {
             list = list.child(footer);
         }
+        let tail_repo = repo.clone();
+        let bottom_repo = repo.clone();
         col()
             .w_full()
             .max_h(if compact { 560.0 } else { 720.0 })
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(18.0)
+            .on_scroll_offset(s.repo_pr_scroll.watch(crate::scroll_load::LOAD_MORE_MARGIN))
+            .on_scroll_tail_gap_if(
+                crate::scroll_load::LOAD_MORE_MARGIN,
+                move |s: &mut State, far| s.repo_pr_scroll_tail(&tail_repo, far),
+            )
+            .on_at_bottom_if(move |s: &mut State, at| {
+                at && s.repo_pr_scroll_tail(&bottom_repo, false)
+            })
             .child(list)
             .scroll_bar(k)
+            .key("repo-pr-scroll")
     } else {
         let filtered = !s.repo_pr_search.text.trim().is_empty();
         let mut empty = col().w_full().padding(4.0).gap(6.0).child(
@@ -4951,10 +4990,6 @@ fn repo_pr_list_card(s: &State, k: &Kit, repo: &Repo, compact: bool) -> El {
                         .build(k)
                         .key("repo-pr-history-retry"),
                 );
-        } else if let Some(action) = repo_pr_open_load_action(s, k, repo) {
-            empty = empty.child(action);
-        } else if repo_pr_history_can_load(s) {
-            empty = empty.child(repo_pr_history_load_action(s, k));
         } else if s.repo_pr_filter != RepoPrFilter::default() {
             empty = empty.child(
                 text_action(
@@ -5023,7 +5058,7 @@ fn repo_pr_empty_text(s: &State, repo: &Repo) -> String {
             if repo_pr_history_exhausted(s) && repo_pr_open_exhausted(s, repo) {
                 "No pull requests for this repository.".into()
             } else {
-                "No pull requests loaded yet. Use the load actions below to see more.".into()
+                "No pull requests loaded yet.".into()
             }
         }
     }
@@ -5034,17 +5069,6 @@ fn repo_pr_open_exhausted(s: &State, repo: &Repo) -> bool {
     s.repo_pr_history.scope == repo.key() && s.repo_pr_history.open.exhausted
 }
 
-fn repo_pr_open_can_load(s: &State, repo: &Repo) -> bool {
-    if !s.repo_pr_filter.includes(RepoPrStatus::Open) {
-        return false;
-    }
-    if s.repo_pr_history.scope != repo.key() {
-        return true;
-    }
-    let track = &s.repo_pr_history.open;
-    !track.loading && !track.exhausted && track.error.is_none()
-}
-
 fn repo_pr_history_exhausted(s: &State) -> bool {
     let statuses = s.repo_pr_filter.history_statuses();
     !statuses.is_empty()
@@ -5053,14 +5077,6 @@ fn repo_pr_history_exhausted(s: &State) -> bool {
                 .track(*status)
                 .is_some_and(|track| track.exhausted)
         })
-}
-
-fn repo_pr_history_can_load(s: &State) -> bool {
-    s.repo_pr_filter.history_statuses().iter().any(|status| {
-        s.repo_pr_history.track(*status).is_some_and(|track| {
-            !track.loading && !track.exhausted && !track.loaded && track.error.is_none()
-        })
-    })
 }
 
 fn repo_pr_history_label(s: &State) -> &'static str {
@@ -5089,37 +5105,9 @@ fn repo_pr_history_loading_row(s: &State, k: &Kit) -> El {
         )
 }
 
-fn repo_pr_history_load_action(s: &State, k: &Kit) -> El {
-    Button::new(format!("Load {} pull requests", repo_pr_history_label(s)))
-        .variant(ButtonVariant::Outline)
-        .icon(&icons::CLOCK)
-        .control_size(ControlSize::Small)
-        .help("Load more pull requests from this repository's history")
-        .on_press(|s: &mut State| s.load_older_repo_prs())
-        .build(k)
-        .key("repo-pr-history-load")
-}
-
-fn repo_pr_open_load_action(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
-    if !repo_pr_open_can_load(s, repo) {
-        return None;
-    }
-    Some(
-        Button::new("Load open pull requests")
-            .variant(ButtonVariant::Outline)
-            .icon(&icons::CLOCK)
-            .control_size(ControlSize::Small)
-            .help("Load more open pull requests for this repository")
-            .on_press(|s: &mut State| s.load_more_repo_open_prs())
-            .build(k)
-            .key("repo-pr-open-load"),
-    )
-}
-
-/// Footer under the loaded closed-state history. It reports a first page that has not started,
-/// progress, an end state or a retry, and only loads from an explicit press. The end message is
-/// withheld while any visible track, including the open queue above, still has pages to load.
-fn repo_pr_history_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
+/// Subtle loading or retry row under the repository history section. Exhausted and idle tracks
+/// render nothing; loading itself never shows a button.
+fn repo_pr_history_footer(s: &State, k: &Kit) -> Option<El> {
     let statuses = s.repo_pr_filter.history_statuses();
     if statuses.is_empty() {
         return None;
@@ -5133,25 +5121,35 @@ fn repo_pr_history_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
     }
     let loading = tracks.iter().any(|track| track.loading);
     let error = tracks.iter().find_map(|track| track.error.as_deref());
-    let exhausted = tracks.iter().all(|track| track.exhausted);
-    let mut footer = row()
-        .key("repo-pr-history-footer")
-        .w_full()
-        .h(38.0)
-        .gap(8.0)
-        .center_y();
     if loading {
-        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
-            text(format!(
-                "Loading {} pull requests…",
-                repo_pr_history_label(s)
-            ))
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .key("repo-pr-history-loading"),
+        return Some(
+            row()
+                .key("repo-pr-history-footer")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).build(k))
+                .child(
+                    text(format!(
+                        "Loading {} pull requests…",
+                        repo_pr_history_label(s)
+                    ))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .key("repo-pr-history-loading"),
+                ),
         );
-    } else if let Some(error) = error {
-        footer = footer
+    }
+    error.map(|error| {
+        row()
+            .key("repo-pr-history-footer")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
             .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
             .child(
                 text("Couldn't load the pull-request history.")
@@ -5167,37 +5165,11 @@ fn repo_pr_history_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
                     .on_press(|s: &mut State| s.retry_repo_pr_history())
                     .build(k)
                     .key("repo-pr-history-retry"),
-            );
-    } else if exhausted {
-        if s.repo_pr_filter.includes(RepoPrStatus::Open) && !repo_pr_open_exhausted(s, repo) {
-            return None;
-        }
-        footer = footer.child(
-            text("End of repository history")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .key("repo-pr-history-end"),
-        );
-    } else if repo_pr_history_can_load(s) {
-        footer = footer.child(repo_pr_history_load_action(s, k));
-    } else {
-        footer = footer.child(
-            Button::new("Load older pull requests")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::CLOCK)
-                .control_size(ControlSize::Small)
-                .help("Load more pull requests from this repository's history")
-                .on_press(|s: &mut State| s.load_older_repo_prs())
-                .build(k)
-                .key("repo-pr-history-load"),
-        );
-    }
-    Some(footer)
+            )
+    })
 }
 
-/// Footer for the repository's paged open queue. The snapshot first page is already shown; this
-/// pages the repository-scoped active endpoint so a busy project's 200-row project snapshot cannot
-/// hide this repository's rows.
+/// Subtle loading or retry row for the repository-scoped open queue; nothing when exhausted.
 fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
     if !s.repo_pr_filter.includes(RepoPrStatus::Open) {
         return None;
@@ -5206,22 +5178,32 @@ fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
     let track = scoped.then_some(&s.repo_pr_history.open);
     let loading = track.is_some_and(|track| track.loading);
     let error = track.and_then(|track| track.error.as_deref());
-    let exhausted = track.is_some_and(|track| track.exhausted);
-    let mut footer = row()
-        .key("repo-pr-open-footer")
-        .w_full()
-        .h(38.0)
-        .gap(8.0)
-        .center_y();
     if loading {
-        footer = footer.child(Spinner::new().size(12.0).build(k)).child(
-            text("Loading more open pull requests…")
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .key("repo-pr-open-loading"),
+        return Some(
+            row()
+                .key("repo-pr-open-footer")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().size(12.0).build(k))
+                .child(
+                    text("Loading more open pull requests…")
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .key("repo-pr-open-loading"),
+                ),
         );
-    } else if let Some(error) = error {
-        footer = footer
+    }
+    error.map(|error| {
+        row()
+            .key("repo-pr-open-footer")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
             .child(icon(&icons::WARNING, 12.0).color(k.c.warning.fg))
             .child(
                 text("Couldn't load more open pull requests.")
@@ -5237,31 +5219,15 @@ fn repo_pr_open_footer(s: &State, k: &Kit, repo: &Repo) -> Option<El> {
                     .on_press(|s: &mut State| s.retry_repo_pr_history())
                     .build(k)
                     .key("repo-pr-open-retry"),
-            );
-    } else if exhausted {
-        footer = footer.child(
-            text("End of open pull requests")
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .key("repo-pr-open-end"),
-        );
-    } else {
-        footer = footer.child(
-            Button::new("Load more open pull requests")
-                .variant(ButtonVariant::GhostMuted)
-                .icon(&icons::CLOCK)
-                .control_size(ControlSize::Small)
-                .help("Load more open pull requests for this repository")
-                .on_press(|s: &mut State| s.load_more_repo_open_prs())
-                .build(k)
-                .key("repo-pr-open-load"),
-        );
-    }
-    Some(footer)
+            )
+    })
 }
 
 fn pr_section(s: &State, k: &Kit, status: RepoPrStatus, prs: &[&PullRequest]) -> El {
-    let mut section = col().w_full().gap(2.0);
+    let mut section = col()
+        .w_full()
+        .gap(2.0)
+        .key(format!("repo-pr-section-{}", status.slug()));
     section = section.child(
         row()
             .w_full()

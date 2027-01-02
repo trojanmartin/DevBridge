@@ -62,6 +62,7 @@ use crate::release_tracker::{
     ReleaseJiraReference, ReleaseManifest, ReleaseTrackerClient, compare_versions,
     filter_release_jira_items, jira_release_jql, parse_component_filter,
 };
+use crate::scroll_load::AutoLoadScroll;
 use crate::updater::{self, Release, StagedUpdate};
 
 /// Paint-only key prefix of the active in-file find highlight in the diff viewer.
@@ -6490,9 +6491,8 @@ pub struct State {
     /// A small recent cache of PRs opened from lazy history. It keeps Back/Forward able to
     /// restore a detail even after a project/repository scope reset drops the page rows.
     pub recent_lazy_prs: Vec<PullRequest>,
-    /// Whether the inbox has been scrolled far enough to arm automatic history loading. The page
-    /// filter clears it on edit so typing can never start a fetch.
-    pub pr_inbox_scrolled: bool,
+    /// Near-bottom scroll arming for the global inbox page scroller.
+    pub pr_inbox_scroll: AutoLoadScroll,
     /// Build checks for the Dashboard's visible pull-request rows. Dashboard-owned and memory
     /// only; hydration runs from `poll`, never from render.
     pub dashboard_checks: HashMap<String, DashboardChecks>,
@@ -6552,8 +6552,10 @@ pub struct State {
     pub repo_pr_sort_direction: SortDirection,
     pub repo_pr_search: TextEdit,
     /// Lazy merged/abandoned history for the selected repository. Memory only; never fetched from
-    /// render or refresh, only from an explicit filter/footer action.
+    /// render or refresh, only from scroll, keyboard or explicit filter actions.
     pub repo_pr_history: RepoPrHistory,
+    /// Near-bottom scroll arming for the repository PR queue viewport.
+    pub repo_pr_scroll: AutoLoadScroll,
     /// Persisted width and collapsed state for the repository PR queue.
     pub repo_pr_list_width: f32,
     pub repo_pr_list_collapsed: bool,
@@ -7668,7 +7670,7 @@ impl State {
             pr_inbox_open: PrInboxOpen::default(),
             pr_inbox_abandoned: PrInboxAbandoned::default(),
             recent_lazy_prs: Vec::new(),
-            pr_inbox_scrolled: false,
+            pr_inbox_scroll: AutoLoadScroll::default(),
             dashboard_checks: HashMap::new(),
             pr_description_open: true,
             jira_detail_open: true,
@@ -7698,6 +7700,7 @@ impl State {
             repo_branch_policy_popover: None,
             repo_pr_filter: RepoPrFilter::Open,
             repo_pr_history: RepoPrHistory::default(),
+            repo_pr_scroll: AutoLoadScroll::default(),
             repo_pr_sort: RepoPrSort::Recent,
             repo_pr_sort_direction: RepoPrSort::Recent.default_direction(),
             repo_pr_search: TextEdit::default(),
@@ -11543,10 +11546,12 @@ impl State {
     }
 
     /// Show a repository filter and lazily start the history pages it needs. Explicit filter
-    /// actions call this; render paths never do. Open pages stay explicit so entering the queue
-    /// keeps the cached first page without a network request.
+    /// actions call this; render paths never do. Open pages stay lazy until the queue scrolls
+    /// near its bottom, so entering the queue keeps the cached first page without a network
+    /// request.
     pub fn set_repo_pr_filter(&mut self, filter: RepoPrFilter) {
         self.repo_pr_filter = filter;
+        self.repo_pr_scroll.disarm();
         self.ensure_repo_pr_history();
     }
 
@@ -11563,19 +11568,51 @@ impl State {
         }
     }
 
-    /// Explicit "Load older" footer action. It advances every visible closed-state history that
-    /// still has pages; the first call after a reset starts page zero.
-    pub fn load_older_repo_prs(&mut self) {
-        for status in self.repo_pr_filter.history_statuses() {
-            self.load_repo_pr_history_page(*status);
+    /// Scroll event callback for the repository PR queue. Loads the next page for every visible
+    /// track only after an actual near-bottom scroll armed the viewport.
+    pub fn repo_pr_scroll_tail(&mut self, repo: &crate::model::Repo, far: bool) -> bool {
+        if far {
+            self.repo_pr_scroll.disarm();
+            return false;
         }
+        if !self.repo_pr_scroll.take_armed() {
+            return false;
+        }
+        self.auto_load_repo_prs_near_bottom(repo)
     }
 
-    /// Explicit "Load more open pull requests" action for the repository queue. The project-wide
-    /// snapshot cannot cover a busy project's whole active list, so this pages the
-    /// repository-scoped active endpoint until it returns a short page.
-    pub fn load_more_repo_open_prs(&mut self) {
-        self.load_repo_pr_history_page(RepoPrStatus::Open);
+    /// Start the next page for each visible repository queue/history track that still has one.
+    /// Shared by the scroll callback and keyboard navigation; callers never run this from render.
+    pub fn auto_load_repo_prs_near_bottom(&mut self, repo: &crate::model::Repo) -> bool {
+        if self.selected_repo.as_deref() != Some(repo.key().as_str()) {
+            return false;
+        }
+        if !self.repo_allowed(&repo.org_url, &repo.project, &repo.name) {
+            return false;
+        }
+        let scope_matches = self.repo_pr_history.scope == repo.key();
+        let mut started = false;
+        if self.repo_pr_filter.includes(RepoPrStatus::Open) {
+            let can_load = !scope_matches
+                || !self.repo_pr_history.open.loading
+                    && !self.repo_pr_history.open.exhausted
+                    && self.repo_pr_history.open.error.is_none();
+            if can_load {
+                self.load_repo_pr_history_page(RepoPrStatus::Open);
+                started = true;
+            }
+        }
+        for status in self.repo_pr_filter.history_statuses() {
+            let can_load = !scope_matches
+                || self.repo_pr_history.track(*status).is_some_and(|track| {
+                    !track.loading && !track.exhausted && track.error.is_none()
+                });
+            if can_load {
+                self.load_repo_pr_history_page(*status);
+                started = true;
+            }
+        }
+        started
     }
 
     /// Retry only the history tracks that failed.
@@ -11600,6 +11637,28 @@ impl State {
     /// Drop lazily loaded repository history. Called when the selected repository changes.
     pub fn reset_repo_pr_history(&mut self) {
         self.repo_pr_history = RepoPrHistory::default();
+        self.repo_pr_scroll.reset();
+    }
+
+    /// Drop pending near-bottom arming for the selected repository's scrollable lists when the
+    /// workspace switches tabs, so returning to a list never auto-loads from stale geometry.
+    fn reset_repository_scroll_watches(&mut self) {
+        self.repo_pr_scroll.reset();
+        let Some(repo) = self.selected_repo_ref().cloned() else {
+            return;
+        };
+        let repo_key = repo.key();
+        if let Some(state) = self.repo_commits.get_mut(&repo_key) {
+            state.scroll.reset();
+        }
+        if let Some(state) = self.repo_code_search.get_mut(&repo_key) {
+            state.scroll.reset();
+        }
+        let branch_key = Self::repo_branch_key(&repo);
+        if let Some(state) = self.repo_branch_lists.get_mut(&branch_key) {
+            state.scroll.reset();
+            state.auto_load_stats = false;
+        }
     }
 
     /// Remember a directly fetched closed PR for the selected repository so its detail row is
@@ -12560,6 +12619,7 @@ impl State {
         }
         self.pr_view = view;
         self.pr_cursor = None;
+        self.pr_inbox_scroll.disarm();
     }
 
     /// Number of active filter values shown on the Filters button badge.
@@ -12952,7 +13012,7 @@ impl State {
     /// every edit, so typing can never start a request even when a filtered list becomes
     /// short. A deliberate filter choice or leaving the search field still pages history.
     pub fn disarm_pr_inbox_auto_load(&mut self) {
-        self.pr_inbox_scrolled = false;
+        self.pr_inbox_scroll.disarm();
     }
 
     /// Search focus bookkeeping: arming the field pauses scroll-triggered paging, and
@@ -13007,17 +13067,69 @@ impl State {
         }
     }
 
-    /// Explicitly load the next completed-PR page. This is the footer's action and the retry
-    /// path; rendering never calls it.
+    /// Load the next completed-PR page. Used by near-bottom auto-load, retry and tests; rendering
+    /// never calls it.
     pub fn load_older_inbox_prs(&mut self) {
         self.load_older_inbox_prs_inner();
     }
 
-    /// Called by the footer's visible callback. Automatic loading only runs after the user has
-    /// scrolled the inbox, never merely because a filter changed which rows fit on screen.
-    pub fn maybe_load_older_inbox_prs(&mut self) {
-        if self.pr_inbox_scrolled && self.pr_inbox_history.error.is_none() {
-            self.load_older_inbox_prs_inner();
+    /// Scroll event callback for the inbox page scroller. Starts the next page for the active
+    /// view only after an actual near-bottom scroll armed the list.
+    pub fn pr_inbox_scroll_tail(&mut self, far: bool) -> bool {
+        if self.screen != Screen::PullRequests || self.selected_pr.is_some() {
+            self.pr_inbox_scroll.disarm();
+            return false;
+        }
+        if far {
+            self.pr_inbox_scroll.disarm();
+            return false;
+        }
+        if !self.pr_inbox_scroll.take_armed() {
+            return false;
+        }
+        if self.pr_navigation_field_focused() {
+            return false;
+        }
+        self.auto_load_current_inbox_page()
+    }
+
+    /// Start the next page for the active inbox view when the list reaches its end through
+    /// keyboard navigation. Guards, view and selection checks live here; render never calls it.
+    pub fn auto_load_current_inbox_page(&mut self) -> bool {
+        if self.screen != Screen::PullRequests || self.selected_pr.is_some() {
+            return false;
+        }
+        match self.pr_view {
+            PrView::Open => {
+                if self.pr_inbox_open.loading
+                    || self.pr_inbox_open.exhausted
+                    || self.pr_inbox_open.error.is_some()
+                {
+                    return false;
+                }
+                self.load_older_inbox_open_prs();
+                true
+            }
+            PrView::Merged => {
+                if self.pr_inbox_history.loading
+                    || self.pr_inbox_history.exhausted
+                    || self.pr_inbox_history.error.is_some()
+                {
+                    return false;
+                }
+                self.load_older_inbox_prs();
+                true
+            }
+            PrView::Abandoned => {
+                if self.pr_inbox_abandoned.loading
+                    || self.pr_inbox_abandoned.exhausted
+                    || self.pr_inbox_abandoned.error.is_some()
+                {
+                    return false;
+                }
+                self.load_older_inbox_abandoned_prs();
+                true
+            }
         }
     }
 
@@ -13089,18 +13201,10 @@ impl State {
         }
     }
 
-    /// Explicitly load the next active-PR page. This is the Open view footer's action and the
-    /// retry path; rendering never calls it.
+    /// Load the next active-PR page. Used by near-bottom auto-load, retry and tests; rendering
+    /// never calls it.
     pub fn load_older_inbox_open_prs(&mut self) {
         self.load_older_inbox_open_prs_inner();
-    }
-
-    /// Called by the Open view footer's visible callback. It only loads after the user has
-    /// scrolled the inbox, matching the merged footer's rule.
-    pub fn maybe_load_older_inbox_open_prs(&mut self) {
-        if self.pr_inbox_scrolled && self.pr_inbox_open.error.is_none() {
-            self.load_older_inbox_open_prs_inner();
-        }
     }
 
     /// Retry a failed active-PR page from the same cursor.
@@ -13162,18 +13266,10 @@ impl State {
         }
     }
 
-    /// Explicitly load the next abandoned-PR page. This is the footer's action and the retry
-    /// path; rendering never calls it.
+    /// Load the next abandoned-PR page. Used by near-bottom auto-load, retry and tests; rendering
+    /// never calls it.
     pub fn load_older_inbox_abandoned_prs(&mut self) {
         self.load_older_inbox_abandoned_prs_inner();
-    }
-
-    /// Called by the Abandoned view footer's visible callback. It only loads after the user has
-    /// scrolled the inbox, matching the merged footer's rule.
-    pub fn maybe_load_older_inbox_abandoned_prs(&mut self) {
-        if self.pr_inbox_scrolled && self.pr_inbox_abandoned.error.is_none() {
-            self.load_older_inbox_abandoned_prs_inner();
-        }
     }
 
     /// Retry a failed abandoned-PR page from the same cursor.
@@ -14303,6 +14399,7 @@ impl State {
             state.find.reset();
         }
         self.screen = screen;
+        self.pr_inbox_scroll.reset();
         self.search = TextEdit::default();
         self.release_detail_search = TextEdit::default();
         self.run_view = None;
@@ -22134,7 +22231,7 @@ impl State {
         self.pr_inbox_open = PrInboxOpen::default();
         self.pr_inbox_abandoned = PrInboxAbandoned::default();
         self.recent_lazy_prs.clear();
-        self.pr_inbox_scrolled = false;
+        self.pr_inbox_scroll.reset();
         self.pr_row_menu = None;
         self.pr_preset_menu = None;
         self.pr_preset_rename = None;
@@ -25198,6 +25295,7 @@ impl State {
                 return;
             }
             s.begin_navigation();
+            s.reset_repository_scroll_watches();
             match mode {
                 RepoMode::Files => {
                     if s.selected_pr.is_some() {
@@ -25298,6 +25396,7 @@ impl State {
             }
             s.repo_mode = RepoMode::Files;
             s.repo_files_view = view;
+            s.reset_repository_scroll_watches();
             match view {
                 RepoFilesView::Browse => s.show_repo_files(),
                 RepoFilesView::History => s.show_repo_history(),
@@ -26677,16 +26776,41 @@ impl State {
         self.start_repo_code_search(repo, skip);
     }
 
-    /// The "Load more results" footer action. It is an explicit click, so it starts at once.
-    pub fn load_more_repo_code_search(&mut self, repo: &crate::model::Repo) {
-        let Some(state) = self.repo_code_search.get(&repo.key()) else {
-            return;
+    /// Scroll event callback for code-search results. Loads the next page only after an actual
+    /// near-bottom scroll armed the result list.
+    pub fn repo_code_search_scroll_tail(&mut self, repo: &crate::model::Repo, far: bool) -> bool {
+        let key = repo.key();
+        let Some(state) = self.repo_code_search.get_mut(&key) else {
+            return false;
         };
-        if !state.can_load_more() {
-            return;
+        if far {
+            state.scroll.disarm();
+            return false;
+        }
+        if !state.scroll.take_armed() {
+            return false;
+        }
+        self.auto_load_repo_code_search(repo)
+    }
+
+    /// Start the next code-search page when one exists and no request or error blocks it.
+    pub fn auto_load_repo_code_search(&mut self, repo: &crate::model::Repo) -> bool {
+        if self.screen != Screen::Repositories
+            || self.repo_mode != RepoMode::Files
+            || self.repo_files_view != RepoFilesView::Browse
+            || self.selected_repo.as_deref() != Some(repo.key().as_str())
+        {
+            return false;
+        }
+        let Some(state) = self.repo_code_search.get(&repo.key()) else {
+            return false;
+        };
+        if state.error.is_some() || !state.can_load_more() {
+            return false;
         }
         let skip = state.next_skip;
         self.start_repo_code_search(repo, skip);
+        true
     }
 
     /// Re-scope the code search to the explorer's current ref and re-run a ready query. Used by
@@ -26918,7 +27042,8 @@ impl State {
     }
 
     /// Load the first page (or the next older page) of commits at the state's ref and optional
-    /// path filter. Rendering never calls this; mode entry, refresh and the explicit footer do.
+    /// path filter. Rendering never calls this; mode entry, refresh, near-bottom scroll, keyboard
+    /// end navigation and retry do.
     pub fn load_repo_commits(&mut self, repo: &crate::model::Repo, append: bool) {
         let key = repo.key();
         let backend = self.backend.clone();
@@ -26986,6 +27111,49 @@ impl State {
         }
     }
 
+    /// Scroll event callback for a commit history list. Loads the next older page only after an
+    /// actual near-bottom scroll armed that list.
+    pub fn repo_commits_scroll_tail(&mut self, repo: &crate::model::Repo, far: bool) -> bool {
+        let key = repo.key();
+        let Some(state) = self.repo_commits.get_mut(&key) else {
+            return false;
+        };
+        if far {
+            state.scroll.disarm();
+            return false;
+        }
+        if !state.scroll.take_armed() {
+            return false;
+        }
+        self.auto_load_repo_commits_near_bottom(repo)
+    }
+
+    /// Start the next older commit page when one exists and no request is already in flight.
+    pub fn auto_load_repo_commits_near_bottom(&mut self, repo: &crate::model::Repo) -> bool {
+        if self.screen != Screen::Repositories
+            || self.repo_mode != RepoMode::Files
+            || self.repo_files_view != RepoFilesView::History
+            || self.selected_repo.as_deref() != Some(repo.key().as_str())
+        {
+            return false;
+        }
+        let key = repo.key();
+        let Some(state) = self.repo_commits.get(&key) else {
+            return false;
+        };
+        if !state.loaded
+            || state.loading
+            || state.exhausted
+            || state.error.is_some()
+            || state.next_skip == 0
+            || state.commits.len() >= crate::explorer::MAX_COMMITS
+        {
+            return false;
+        }
+        self.load_repo_commits(repo, true);
+        true
+    }
+
     /// Explicit refresh: drop the loaded rows and detail, then load the first page again.
     pub fn refresh_repo_commits(&mut self, repo: &crate::model::Repo) {
         self.ensure_repo_commits(repo).reset_results();
@@ -27048,6 +27216,7 @@ impl State {
             return false;
         }
         state.filter = TextEdit::default();
+        state.scroll.disarm();
         true
     }
 
@@ -27224,12 +27393,49 @@ impl State {
         self.load_repo_commits(repo, false);
     }
 
-    /// Move the commit cursor. It never fetches; Enter (or a click) loads the detail.
-    pub fn move_repo_commit_selection(&mut self, repo: &crate::model::Repo, delta: isize) -> bool {
-        let Some(state) = self.repo_commits.get_mut(&repo.key()) else {
-            return false;
+    /// Record keyboard focus on a commit row. Focus never loads the detail; when it reaches the
+    /// end of the loaded rows it starts the next older page near the bottom.
+    pub fn note_repo_commit_focus(&mut self, repo: &crate::model::Repo, commit_id: &str) {
+        self.ensure_repo_commits(repo).select(commit_id);
+        let near_end = {
+            let Some(state) = self.repo_commits.get(&repo.key()) else {
+                return;
+            };
+            let rows = state.visible_commits();
+            let index = state
+                .selected
+                .as_deref()
+                .and_then(|selected| rows.iter().position(|commit| commit.id == selected))
+                .unwrap_or(0);
+            index.saturating_add(3) >= rows.len()
         };
-        state.move_selection(delta)
+        if near_end {
+            self.auto_load_repo_commits_near_bottom(repo);
+        }
+    }
+
+    /// Move the commit cursor. It never fetches; Enter (or a click) loads the detail. Reaching
+    /// the end of the loaded rows starts the next older page near the bottom.
+    pub fn move_repo_commit_selection(&mut self, repo: &crate::model::Repo, delta: isize) -> bool {
+        let near_end = {
+            let Some(state) = self.repo_commits.get_mut(&repo.key()) else {
+                return false;
+            };
+            if !state.move_selection(delta) {
+                return false;
+            }
+            let rows = state.visible_commits();
+            let index = state
+                .selected
+                .as_deref()
+                .and_then(|selected| rows.iter().position(|commit| commit.id == selected))
+                .unwrap_or(0);
+            index.saturating_add(3) >= rows.len()
+        };
+        if near_end {
+            self.auto_load_repo_commits_near_bottom(repo);
+        }
+        true
     }
 
     /// Enter on the commit list: select the focused commit and load its detail.
@@ -28009,10 +28215,53 @@ impl State {
         }
     }
 
-    /// Raise the ahead/behind target by one explicit batch and start the next requests.
-    pub fn load_more_repo_branch_stats(&mut self, repo: &crate::model::Repo) {
-        self.ensure_repo_branch_list(repo).request_more_stats();
+    /// Scroll event callback for the Refs list. Arms continued ahead/behind batches only after an
+    /// actual near-bottom scroll.
+    pub fn repo_branches_scroll_tail(&mut self, repo: &crate::model::Repo, far: bool) -> bool {
+        let key = Self::repo_branch_key(repo);
+        let Some(state) = self.repo_branch_lists.get_mut(&key) else {
+            return false;
+        };
+        if far {
+            state.scroll.disarm();
+            state.auto_load_stats = false;
+            return false;
+        }
+        if !state.scroll.take_armed() {
+            return false;
+        }
+        state.auto_load_stats = true;
+        self.continue_repo_branch_stats_auto_load(repo)
+    }
+
+    /// Continue loading ahead/behind stats batches while the reader stays at the bottom of the
+    /// Refs list and no stats request is already in flight.
+    fn continue_repo_branch_stats_auto_load(&mut self, repo: &crate::model::Repo) -> bool {
+        if self.screen != Screen::Repositories
+            || self.repo_mode != RepoMode::Files
+            || self.repo_files_view != RepoFilesView::Refs
+            || self.selected_repo.as_deref() != Some(repo.key().as_str())
+        {
+            return false;
+        }
+        let key = Self::repo_branch_key(repo);
+        let Some(state) = self.repo_branch_lists.get_mut(&key) else {
+            return false;
+        };
+        if !state.auto_load_stats
+            || state.tab != RepoBranchesTab::Branches
+            || state.stats_unavailable
+            || !state.stats_in_flight.is_empty()
+        {
+            return false;
+        }
+        if state.stats_remaining() == 0 {
+            state.auto_load_stats = false;
+            return false;
+        }
+        state.request_more_stats();
         self.advance_repo_branch_stats(repo);
+        true
     }
 
     /// Start up to the bounded in-flight limit. Replies call back into here so the batch drains
@@ -28516,6 +28765,7 @@ impl State {
                 s.cancel_pr_background(&previous);
             }
             s.pr_open_warm = None;
+            s.pr_inbox_scroll.reset();
             s.pr_cursor = Some(pr.key());
             s.reset_jira_interaction();
             s.pr_tab = PrTab::Overview;
@@ -28891,6 +29141,7 @@ impl State {
             self.pr_cursor = Some(key);
         }
         self.pr_open_warm = None;
+        self.pr_inbox_scroll.disarm();
         self.selected_pr = None;
         self.pr_detail = None;
         self.pr_comments = None;
@@ -33556,6 +33807,7 @@ impl State {
                 if applied && let Some(repo) = self.repo_for_branch_key(&repo_key) {
                     // Drain the bounded batch from the poll path, never from render.
                     self.advance_repo_branch_stats(&repo);
+                    self.continue_repo_branch_stats_auto_load(&repo);
                 }
                 applied
             }
@@ -38897,7 +39149,6 @@ mod tests {
             .step(rune_kit::ComboboxEvent::Toggle { current: None });
         assert!(first.pr_project_filter.is_open());
         first.pr_cursor = Some("pr-row".into());
-        first.pr_inbox_scrolled = true;
 
         first.persist_session();
         let payload = first.db.pref(SESSION_PREF).unwrap().expect("session pref");
@@ -38905,7 +39156,6 @@ mod tests {
             "typed filter",
             "pr_project_filter",
             "pr_cursor",
-            "pr_inbox_scrolled",
             "pr_presets",
         ] {
             assert!(
@@ -41368,13 +41618,17 @@ mod tests {
         state.pr_inbox_abandoned = PrInboxAbandoned {
             scope,
             page: 1,
+            error: Some("previous failure".into()),
             ..PrInboxAbandoned::default()
         };
-        state.pr_inbox_scrolled = false;
-        state.maybe_load_older_inbox_abandoned_prs();
-        assert!(!state.pr_inbox_abandoned.loading);
-        state.pr_inbox_scrolled = true;
-        state.maybe_load_older_inbox_abandoned_prs();
+        assert!(!state.auto_load_current_inbox_page());
+        assert_eq!(
+            state.pr_inbox_abandoned.error.as_deref(),
+            Some("previous failure"),
+            "an error blocks automatic page loading until Retry"
+        );
+        state.pr_inbox_abandoned.error = None;
+        assert!(state.auto_load_current_inbox_page());
         assert!(state.pr_inbox_abandoned.error.is_some());
     }
 
@@ -41435,10 +41689,10 @@ mod tests {
             .cloned()
             .expect("cached open row");
 
-        state.load_more_repo_open_prs();
+        state.auto_load_repo_prs_near_bottom(&repo);
         assert!(state.repo_pr_history.open.loading);
         assert_eq!(state.repo_pr_history.open.page, 0);
-        state.load_more_repo_open_prs();
+        state.auto_load_repo_prs_near_bottom(&repo);
         assert_eq!(state.repo_pr_history.open.page, 0);
 
         let missed = open_pr(23_000, "busy project missed open row");
@@ -41482,7 +41736,7 @@ mod tests {
     fn repository_open_scope_changes_reset_the_pager() {
         let (mut state, repo) = history_state();
         state.repo_pr_filter = RepoPrFilter::Open;
-        state.load_more_repo_open_prs();
+        state.auto_load_repo_prs_near_bottom(&repo);
         assert!(state.repo_pr_history.open.loading);
         state.repo_pr_history.open.page = 4;
         state.repo_pr_history.open.loaded = true;

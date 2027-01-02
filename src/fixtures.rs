@@ -3490,7 +3490,7 @@ pub fn repository_branches(s: &mut State) {
         "user/mara/availability-refactor-with-a-very-long-branch-name".to_string(),
     ];
     let mut stats = std::collections::HashMap::new();
-    for (index, name) in names.iter().take(5).enumerate() {
+    for (index, name) in names.iter().enumerate() {
         stats.insert(
             name.clone(),
             BranchStats {
@@ -3502,6 +3502,8 @@ pub fn repository_branches(s: &mut State) {
                     "Priya Raman",
                     "Tomas Lind",
                     "Mara Jensen",
+                    "Jonas Berg",
+                    "Priya Raman",
                 ][index]
                     .into(),
                 authored: ago(38 + index as i64 * 300),
@@ -3511,10 +3513,12 @@ pub fn repository_branches(s: &mut State) {
                     "Rename availability service and update callers",
                     "Add health checks for the catalog API",
                     "Split pricing rules out of the product model",
+                    "Link PR and pipeline evidence in the release view",
+                    "Refresh availability for the long-lived branch",
                 ][index]
                     .into(),
-                ahead: [0, 3, 1, 12, 0][index],
-                behind: [0, 6, 2, 24, 0][index],
+                ahead: [0, 3, 1, 12, 0, 2, 1][index],
+                behind: [0, 6, 2, 24, 0, 5, 8][index],
                 is_base_version: index == 0,
             },
         );
@@ -4037,8 +4041,8 @@ pub fn pull_requests_active_filters(s: &mut State) {
     }];
 }
 
-/// Older completed pull requests already loaded past the recent snapshot, shown with the lazy
-/// history footer at its end state. The rows are clones with old timestamps so the scene is
+/// Older completed pull requests already loaded past the recent snapshot at the lazy history's
+/// exhausted state (no footer). The rows are clones with old timestamps so the scene is
 /// deterministic and never asks Azure DevOps for a page.
 pub fn pull_requests_history(s: &mut State) {
     pull_requests_inbox(s);
