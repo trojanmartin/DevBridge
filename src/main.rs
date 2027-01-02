@@ -16463,6 +16463,11 @@ mod tests {
             assert!(has_text(&runtime, group.title), "missing {}", group.title);
         }
         assert!(runtime.find("shortcut-row-?").is_some());
+        assert!(runtime.find("shortcut-row-mod+k").is_some());
+        assert!(
+            text_in_keyed_row(&runtime, &ui::shortcut_label("mod+k"), "shortcut-key-mod+k"),
+            "the shortcut reference lists the palette chord"
+        );
         assert!(runtime.find("shortcut-row-mod+shift+/").is_some());
         assert!(runtime.find("shortcut-row-mod+1").is_some());
         assert!(runtime.find("shortcut-row-a").is_some());
@@ -16479,8 +16484,8 @@ mod tests {
         assert!(runtime.find("shortcuts-modal").is_none());
         assert_eq!(
             runtime.presented_focus_key(),
-            Some("topbar-jump"),
-            "closing returns focus to the palette trigger"
+            None,
+            "closing clears modal focus without parking it on a removed trigger"
         );
         assert_eq!(
             state::PaletteCommand::Shortcuts.shortcut(),
@@ -33807,6 +33812,8 @@ mod tests {
             runtime.frame(1.0 / 60.0);
         }
         assert!(runtime.find("search").is_none());
+        assert!(runtime.find("topbar-jump").is_none());
+        assert!(!has_text_containing(&runtime, "Search or jump"));
         assert!(runtime.find("repo-mode-switch").is_none());
         for key in [
             "topbar-title",
@@ -37143,53 +37150,166 @@ mod tests {
         );
     }
     #[test]
-    fn topbar_exposes_search_or_jump_trigger_and_sidebar_keeps_only_local_filter() {
+    fn topbar_has_no_search_or_jump_trigger_and_palette_opens_globally() {
+        let pages: [(&str, Scene); 6] = [
+            ("dashboard", fixtures::dashboard),
+            ("pull-requests-inbox", fixtures::pull_requests_inbox),
+            ("repository-files", fixtures::repository_files),
+            ("pipelines-overview", fixtures::pipelines_overview),
+            ("pipeline-run", fixtures::pipelines),
+            ("releases", fixtures::releases),
+        ];
         for size in [(1360.0, 860.0), (1040.0, 680.0)] {
-            let mut runtime = render_sized(fixtures::dashboard, size);
-            let info = element_info(&runtime, "topbar-jump");
-            assert_eq!(info.role, "button");
-            assert!(info.focusable);
-            assert!(
-                info.label
-                    .as_deref()
-                    .is_some_and(|label| label.contains("Search or jump")),
-                "accessible trigger label: {:?}",
-                info.label
-            );
-            let hint = ui::shortcut_label("mod+k");
-            assert_eq!(
-                element_text(&runtime, "topbar-jump-hint").as_deref(),
-                Some(hint.as_str()),
-                "the trigger shows the palette shortcut at {size:?}"
-            );
-            assert!(
-                runtime.find("sidebar-jump").is_none(),
-                "the sidebar no longer duplicates the global search trigger"
-            );
-            assert!(runtime.find("sidebar-repo-filter").is_some());
-            assert!(runtime.find("rail-jump").is_none());
+            for (name, scene) in pages {
+                let mut runtime = render_sized(scene, size);
+                for key in ["topbar-jump", "topbar-jump-hint", "topbar-search"] {
+                    assert!(
+                        runtime.find(key).is_none(),
+                        "{name} keeps {key} out of the topbar at {size:?}"
+                    );
+                }
+                assert!(
+                    !has_text_containing(&runtime, "Search or jump"),
+                    "{name} renders no topbar search trigger text at {size:?}"
+                );
+                assert!(
+                    runtime.find("sidebar-repo-filter").is_some(),
+                    "{name} keeps the sidebar repository filter at {size:?}"
+                );
+                assert!(runtime.state.shared.drain().is_empty());
 
-            click(&mut runtime, "topbar-jump");
-            assert!(runtime.state.palette_open);
-            assert!(runtime.state.palette.focused);
-            assert!(runtime.find("palette-input").is_some());
-            assert!(runtime.state.shared.drain().is_empty());
+                // The global chord still opens the palette focused on its field.
+                open_palette(&mut runtime);
+                assert!(runtime.state.palette_open, "{name} at {size:?}");
+                assert!(runtime.state.palette.focused, "{name} at {size:?}");
+                assert!(
+                    runtime.find("palette-input").is_some(),
+                    "{name} at {size:?}"
+                );
+                assert!(runtime.state.shared.drain().is_empty());
 
-            press(&mut runtime, plain_key(rune::Key::Escape));
-            runtime.frame(1.0 / 60.0);
-            assert!(!runtime.state.palette_open);
-            assert_eq!(
-                runtime.presented_focus_key(),
-                Some("topbar-jump"),
-                "Escape returns focus to the visible trigger"
-            );
+                press(&mut runtime, plain_key(rune::Key::Escape));
+                runtime.frame(1.0 / 60.0);
+                assert!(!runtime.state.palette_open, "{name} at {size:?}");
+                assert_eq!(runtime.presented_focus_key(), None, "{name} at {size:?}");
+            }
         }
 
-        let mut collapsed = render_sized(fixtures::sidebar_collapsed, (1040.0, 680.0));
-        click(&mut collapsed, "topbar-jump");
-        assert!(collapsed.state.palette_open);
-        assert!(collapsed.state.palette.focused);
-        assert!(collapsed.find("palette-input").is_some());
+        // The palette chord also works while typing in the sidebar filter.
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::dashboard, size);
+            click(&mut runtime, "sidebar-repo-filter");
+            type_text(&mut runtime, "cat");
+            assert!(runtime.state.sidebar_filter.focused);
+            open_palette(&mut runtime);
+            assert!(runtime.state.palette_open, "sidebar filter at {size:?}");
+            assert!(runtime.state.palette.focused, "sidebar filter at {size:?}");
+            assert!(runtime.find("palette-input").is_some());
+            assert!(runtime.state.shared.drain().is_empty());
+        }
+
+        // The collapsed rail has no icon trigger either; the chord still works.
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut collapsed = render_sized(fixtures::sidebar_collapsed, size);
+            for key in [
+                "topbar-jump",
+                "topbar-jump-hint",
+                "topbar-search",
+                "rail-jump",
+                "sidebar-jump",
+            ] {
+                assert!(collapsed.find(key).is_none(), "{key} at {size:?}");
+            }
+            assert!(!has_text_containing(&collapsed, "Search or jump"));
+            assert!(collapsed.find("sidebar-repo-filter").is_none());
+            open_palette(&mut collapsed);
+            assert!(collapsed.state.palette_open);
+            assert!(collapsed.state.palette.focused);
+            assert!(collapsed.find("palette-input").is_some());
+            assert!(collapsed.state.shared.drain().is_empty());
+        }
+    }
+    #[test]
+    fn topbar_without_search_trigger_aligns_at_both_sizes_themes_and_text_scales() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for scale in [1.0, 1.25] {
+                for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                    for (name, scene) in [
+                        ("dashboard", fixtures::dashboard as fn(&mut State)),
+                        ("pull-requests-inbox", fixtures::pull_requests_inbox),
+                        ("repository-files", fixtures::repository_files),
+                        ("pipelines-overview", fixtures::pipelines_overview),
+                        ("pipeline-run", fixtures::pipelines),
+                        ("releases", fixtures::releases),
+                    ] {
+                        let runtime = render_a11y(scene, size, scale, false, theme);
+                        assert!(
+                            runtime.find("topbar-jump").is_none()
+                                && runtime.find("topbar-search").is_none(),
+                            "{name} {theme:?} {scale}x {size:?} has no topbar trigger"
+                        );
+                        assert!(!has_text_containing(&runtime, "Search or jump"));
+                        let topbar = keyed_rect(&runtime, "topbar");
+                        let history = keyed_rect(&runtime, "nav-forward");
+                        let breadcrumb = keyed_rect(&runtime, "topbar-breadcrumb");
+                        let attention = keyed_rect(&runtime, "attention-button");
+                        let status = keyed_rect(&runtime, "sync-status");
+                        let refresh = keyed_rect(&runtime, "topbar-refresh");
+                        let gap = breadcrumb[0] - (history[0] + history[2]);
+                        assert!(
+                            (4.0..=16.0).contains(&gap),
+                            "{name} {theme:?} {scale}x {size:?}: history sits next to the \
+                             breadcrumb with no dead gap: {gap}"
+                        );
+                        assert!(
+                            breadcrumb[0] + breadcrumb[2] <= attention[0] + 1.0,
+                            "{name} {theme:?} {scale}x {size:?}: title stays clear of rights"
+                        );
+                        assert!(
+                            attention[0] + attention[2] <= status[0] + 1.0
+                                && status[0] + status[2] <= refresh[0] + 1.0,
+                            "{name} {theme:?} {scale}x {size:?}: rights stay ordered"
+                        );
+                        assert!(
+                            history[1] >= topbar[1]
+                                && history[1] + history[3] <= topbar[1] + topbar[3]
+                                && refresh[0] + refresh[2] <= topbar[0] + topbar[2] + 0.5,
+                            "{name} {theme:?} {scale}x {size:?}: topbar controls stay inside \
+                             the bar"
+                        );
+                        let center = topbar[1] + topbar[3] / 2.0;
+                        for (label, rect) in [
+                            ("history", history),
+                            ("attention", attention),
+                            ("status", status),
+                            ("refresh", refresh),
+                        ] {
+                            let rect_center = rect[1] + rect[3] / 2.0;
+                            assert!(
+                                (rect_center - center).abs() <= 4.0,
+                                "{name} {theme:?} {scale}x {size:?}: {label} centers on the \
+                                 topbar: {rect_center} vs {center}"
+                            );
+                        }
+                        let title = keyed_rect(&runtime, "topbar-title");
+                        assert!(
+                            title[0] >= breadcrumb[0] - 0.5 && title[0] <= breadcrumb[0] + 30.0,
+                            "{name} {theme:?} {scale}x {size:?}: title starts at the block edge \
+                             (after any brand icon): {} vs {}",
+                            title[0],
+                            breadcrumb[0]
+                        );
+                        let block_center = (title[1] + breadcrumb[1] + breadcrumb[3]) / 2.0;
+                        assert!(
+                            (block_center - center).abs() <= 4.0,
+                            "{name} {theme:?} {scale}x {size:?}: title block centers on the \
+                             topbar: {block_center} vs {center}"
+                        );
+                        assert!(runtime.state.shared.drain().is_empty());
+                    }
+                }
+            }
+        }
     }
     #[test]
     fn sidebar_keeps_mobile_repositories_visible_at_the_minimum_size() {
@@ -37547,7 +37667,7 @@ mod tests {
         runtime.frame(1.0 / 60.0);
         assert!(!runtime.state.palette_open);
         assert!(runtime.state.palette.text.is_empty());
-        assert_eq!(runtime.presented_focus_key(), Some("topbar-jump"));
+        assert_eq!(runtime.presented_focus_key(), None);
     }
     #[test]
     fn palette_filter_resets_when_the_palette_reopens() {

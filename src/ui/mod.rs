@@ -29,10 +29,7 @@ use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant
 
 use crate::icons;
 use crate::model::Favorite;
-use crate::state::{
-    DiffView, PrTab, RepoFilesView, RepoMode, RepoTab, SIDEBAR_RAIL_WIDTH, SIDEBAR_SPLITTER_WIDTH,
-    Screen, State,
-};
+use crate::state::{DiffView, PrTab, RepoFilesView, RepoMode, RepoTab, Screen, State};
 use components::*;
 #[cfg(test)]
 pub(crate) use components::{LOOK_UP_MENU_ID, TRANSLATE_MENU_ID};
@@ -585,7 +582,7 @@ fn shell(
             .grow(1.0)
             .min_w(0.0)
             .h_full()
-            .child(topbar(s, cx, k, compact, attention_digest))
+            .child(topbar(s, cx, k, attention_digest))
             .child(content(s, k, compact, viewport_height, layers)),
     )
 }
@@ -1148,7 +1145,6 @@ fn topbar(
     s: &State,
     cx: &rune::Cx<State>,
     k: &Kit,
-    _compact: bool,
     attention_digest: &crate::attention::AttentionDigest,
 ) -> El {
     let trailing_inset = cx.chrome_insets().trailing;
@@ -1319,97 +1315,9 @@ fn topbar(
         .window_drag()
         .border_sides([0.0, 0.0, 1.0, 0.0], k.c.border_muted)
         .child(history)
-        .child(topbar_jump(s, cx, k))
         .child(title_block)
         .child(rights)
         .child(repository_actions)
-}
-
-/// The visible command-palette trigger in the topbar. It stays text-full whenever the content
-/// column has room, compacts on narrow/widest-sidebar layouts, and never duplicates the
-/// sidebar's repository filter.
-fn topbar_jump(s: &State, cx: &rune::Cx<State>, k: &Kit) -> El {
-    let sidebar = if s.sidebar_collapsed {
-        SIDEBAR_RAIL_WIDTH
-    } else {
-        s.sidebar_width + SIDEBAR_SPLITTER_WIDTH
-    };
-    let available = cx.window_width() - sidebar - 48.0;
-    let (label, width, show_hint) = if available >= 720.0 {
-        ("Search or jump…", 188.0, true)
-    } else if available >= 590.0 {
-        ("Jump…", 112.0, true)
-    } else {
-        ("Search or jump…", 32.0, false)
-    };
-    let full_label = "Search or jump…";
-    let help = format!(
-        "Search or jump to repositories, pull requests, branches, runs and commands ({})",
-        shortcut_label("mod+k")
-    );
-    let mut content = row()
-        .w(width)
-        .min_h(k.text_size(28.0))
-        .px(8.0)
-        .py(3.0)
-        .gap(6.0)
-        .center_y()
-        .radius(k.radius.md)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_base)
-        .cursor(rune::Cursor::Text)
-        .child(icon(&icons::SEARCH, 14.0).color(k.c.icon_faint));
-    if width > 40.0 {
-        content = content.child(
-            text(label)
-                .font(k.ty.ui)
-                .color(k.c.text_faint)
-                .grow(1.0)
-                .min_w(0.0)
-                .truncate()
-                .help(full_label),
-        );
-    }
-    if show_hint {
-        content = content.child(
-            row()
-                .min_h(k.text_size(20.0))
-                .px(5.0)
-                .py(2.0)
-                .center()
-                .radius(k.radius.sm)
-                .fill(k.c.bg_base)
-                .border(1.0, k.c.border_muted)
-                .child(
-                    text(shortcut_label("mod+k"))
-                        .key("topbar-jump-hint")
-                        .font(k.ty.small)
-                        .color(k.c.text_muted),
-                ),
-        );
-    }
-    k.interactive(content)
-        .key("topbar-jump")
-        .role("button")
-        .label(full_label)
-        .help(help)
-        .focusable(true)
-        .focus_fill(k.c.hover)
-        .no_focus_ring()
-        .on_press(|s: &mut State, tx: &mut Tx| {
-            s.open_palette();
-            tx.focus("palette-input", false);
-        })
-        .on_key(|s: &mut State, ev: &rune::KeyEvent, tx: &mut Tx| {
-            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
-            {
-                s.open_palette();
-                tx.focus("palette-input", false);
-                true
-            } else {
-                false
-            }
-        })
 }
 
 /// Whether the current content surface mounts the shared page filter. Filters live inside each
@@ -2288,7 +2196,7 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.shortcuts_open {
         if ev.key == rune::Key::Escape || is_question_mark_key(ev) || HELP.matches_tx(ev, tx) {
             s.shortcuts_open = false;
-            tx.focus_when_shown("topbar-jump", false);
+            tx.blur();
             return true;
         }
         return false;

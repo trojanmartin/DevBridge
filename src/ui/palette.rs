@@ -206,10 +206,10 @@ pub fn execute_selected(s: &mut State, tx: &mut Tx) {
     }
 }
 
-/// Close the palette and return keyboard focus to the visible search trigger.
+/// Close the palette and clear keyboard focus from the removed input.
 pub fn dismiss(s: &mut State, tx: &mut Tx) {
     s.close_palette();
-    tx.focus_when_shown("topbar-jump", false);
+    tx.blur();
 }
 
 /// The palette panel. It is a normal overlay: the page behind it stays exactly as it was.
