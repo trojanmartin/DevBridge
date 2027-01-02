@@ -5,7 +5,10 @@ use rune::{
     el, icon, rich, row, text,
 };
 use rune_kit::syntax::{Highlighter, SyntaxTheme, lang_for_path};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, Skeleton};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, SegmentedControl,
+    SegmentedLook, SegmentedMetrics, Skeleton,
+};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -112,23 +115,174 @@ pub fn card_title(k: &Kit, label: &str) -> El {
         .color(k.c.text_base)
 }
 
-/// The shared container for a row of segmented choices.
-pub fn segmented(k: &Kit) -> El {
-    row()
-        .padding(3.0)
-        .gap(2.0)
-        .radius(k.radius.lg)
-        .fill(k.c.layer_02)
+/// Metrics and type for one native segmented control variant.
+#[derive(Clone, Copy)]
+struct SegmentStyle {
+    height: f32,
+    inset: f32,
+    gap: f32,
+    radius: f32,
+    padding_x: f32,
+    font: TextStyle,
 }
 
-/// A tighter segmented container for one-line browser and view headers. It uses the same
-/// surface tokens as [`segmented`] but leaves room for the compact control height.
-pub fn segmented_compact(k: &Kit) -> El {
+/// Build a native segmented control with DevBridge's track, pill and type tokens. The control
+/// keeps Rune's radio/tab semantics, roving focus, shared focus ring and keyboard activation.
+fn segmented_kit(k: &Kit, style: SegmentStyle) -> Kit {
+    let mut kit = k.clone();
+    kit.metrics.segmented = Some(SegmentedMetrics {
+        height: style.height,
+        padding_x: style.padding_x,
+        radius: style.radius,
+        inset: style.inset,
+        gap: style.gap,
+    });
+    kit.metrics.segmented_look = Some(SegmentedLook {
+        track_fill: k.c.layer_02,
+        track_border_width: 0.0,
+        track_border_color: k.c.border_base,
+        indicator_fill: k.c.bg_base,
+        indicator_border_width: 1.0,
+        indicator_border_color: k.c.border_base,
+        indicator_elevated: false,
+        hover_fill: k.c.hover,
+        active_ink: k.c.text_base,
+        inactive_ink: k.c.text_muted,
+        flat: true,
+    });
+    kit.ty.ui = style.font;
+    kit
+}
+
+fn compact_style(k: &Kit) -> SegmentStyle {
+    SegmentStyle {
+        height: 26.0,
+        inset: 1.0,
+        gap: 2.0,
+        radius: k.radius.md,
+        padding_x: 8.0,
+        font: k.ty.small_medium,
+    }
+}
+
+fn toolbar_style(k: &Kit) -> SegmentStyle {
+    SegmentStyle {
+        height: 28.0,
+        inset: 0.0,
+        gap: 2.0,
+        radius: k.radius.md,
+        padding_x: 8.0,
+        font: k.ty.small_medium,
+    }
+}
+
+fn settings_style(k: &Kit) -> SegmentStyle {
+    SegmentStyle {
+        height: 34.0,
+        inset: 3.0,
+        gap: 2.0,
+        radius: k.radius.lg,
+        padding_x: 12.0,
+        font: k.ty.ui_medium,
+    }
+}
+
+fn settings_large_style(k: &Kit) -> SegmentStyle {
+    SegmentStyle {
+        height: 38.0,
+        inset: 3.0,
+        gap: 2.0,
+        radius: k.radius.lg,
+        padding_x: 12.0,
+        font: k.ty.ui_medium,
+    }
+}
+
+fn settings_small_style(k: &Kit) -> SegmentStyle {
+    SegmentStyle {
+        height: 30.0,
+        inset: 3.0,
+        gap: 2.0,
+        radius: k.radius.lg,
+        padding_x: 8.0,
+        font: k.ty.small_medium,
+    }
+}
+
+/// A compact native segmented control for one-line browser and view headers.
+pub fn compact_segmented(k: &Kit, control: SegmentedControl) -> El {
+    control.build(&segmented_kit(k, compact_style(k)))
+}
+
+/// Build a content-sized native segmented control so each segment keeps the width of its label
+/// instead of every segment stretching to the widest one.
+fn content_segmented<S: AsRef<str>>(
+    k: &Kit,
+    control: SegmentedControl,
+    labels: &[S],
+    style: SegmentStyle,
+) -> El {
+    let text_width: f32 = labels
+        .iter()
+        .map(|label| rune::text::measure(label.as_ref(), &[], style.font, None).0)
+        .sum();
+    let width = text_width
+        + labels.len() as f32 * 2.0 * style.padding_x
+        + 2.0 * style.inset
+        + labels.len().saturating_sub(1) as f32 * style.gap;
+    let mut kit = segmented_kit(k, style);
+    kit.segments_fit_labels = true;
+    control.width(Some(width)).build(&kit)
+}
+
+/// A compact content-sized native segmented control for one-line browser and view headers.
+pub fn compact_text_segmented<S: AsRef<str>>(
+    k: &Kit,
+    control: SegmentedControl,
+    labels: &[S],
+) -> El {
+    content_segmented(k, control, labels, compact_style(k))
+}
+
+/// A 28-point native segmented control for toolbars whose sibling controls share that height.
+pub fn toolbar_segmented<S: AsRef<str>>(k: &Kit, control: SegmentedControl, labels: &[S]) -> El {
+    content_segmented(k, control, labels, toolbar_style(k))
+}
+
+/// Extend a column settings control's track to the card width while its segments stay
+/// content-sized.
+pub fn settings_track(k: &Kit, control: El) -> El {
     row()
-        .padding(1.0)
-        .gap(2.0)
-        .radius(k.radius.md)
+        .w_full()
+        .radius(k.radius.lg)
         .fill(k.c.layer_02)
+        .child(control)
+}
+
+/// A native segmented control for form choices in Settings.
+pub fn settings_segmented<S: AsRef<str>>(k: &Kit, control: SegmentedControl, labels: &[S]) -> El {
+    settings_track(k, content_segmented(k, control, labels, settings_style(k)))
+}
+
+/// A taller settings segmented control keeping the 32-point radio target for row density.
+pub fn settings_large_segmented<S: AsRef<str>>(
+    k: &Kit,
+    control: SegmentedControl,
+    labels: &[S],
+) -> El {
+    settings_track(
+        k,
+        content_segmented(k, control, labels, settings_large_style(k)),
+    )
+}
+
+/// A native settings segmented control for compact option rows using the small control type.
+pub fn settings_small_segmented<S: AsRef<str>>(
+    k: &Kit,
+    control: SegmentedControl,
+    labels: &[S],
+) -> El {
+    content_segmented(k, control, labels, settings_small_style(k))
 }
 
 /// One labelled status line with a labelled pass/warn marker and an optional inline help hint,
@@ -792,255 +946,6 @@ pub fn chip<S: 'static>(
         .center()
         .radius(13.0)
         .gap(6.0)
-        .border(
-            1.0,
-            if selected {
-                k.c.border_active
-            } else {
-                k.c.border_base
-            },
-        )
-        .fill(if selected {
-            k.c.bg_accent.alpha(0.14)
-        } else {
-            Color::TRANSPARENT
-        })
-        .child(
-            text(label.clone())
-                .font(k.ty.small_medium)
-                .color(if selected {
-                    k.c.text_accent
-                } else {
-                    k.c.text_muted
-                }),
-        );
-    let press = Rc::new(on_press);
-    let pointer = Rc::clone(&press);
-    let key_press = Rc::clone(&press);
-    k.interactive(base)
-        .role("button")
-        .label(label)
-        .checked(selected)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, k.c.border_focus)
-        .on_press(move |s: &mut S| pointer(s))
-        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
-            {
-                key_press(s);
-                true
-            } else {
-                false
-            }
-        })
-}
-
-/// A compact mutually exclusive choice for a [`segmented_compact`] group. It takes an explicit
-/// stable key and carries no count, so compact view controls can keep their test keys without
-/// inventing another visual style.
-pub fn segment_button<S: 'static>(
-    k: &Kit,
-    label: impl Into<String>,
-    selected: bool,
-    key: impl Into<String>,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let label = label.into();
-    let key = key.into();
-    let base = row()
-        .h(24.0)
-        .px(8.0)
-        .center()
-        .radius(k.radius.sm + 2.0)
-        .fill(if selected {
-            k.c.bg_base
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if selected {
-                k.c.border_base
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .child(text(label).font(k.ty.small_medium).color(if selected {
-            k.c.text_base
-        } else {
-            k.c.text_muted
-        }))
-        .key(key);
-    let press = Rc::new(on_press);
-    let pointer = press.clone();
-    let key_press = press.clone();
-    k.interactive(base)
-        .focusable(true)
-        .role("tab")
-        .checked(selected)
-        .focus_ring(2.0, -2.0, k.c.border_focus)
-        .on_press(move |s: &mut S| pointer(s))
-        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
-            {
-                key_press(s);
-                true
-            } else {
-                false
-            }
-        })
-}
-
-/// A shared single-select group with WAI-ARIA `radiogroup` semantics and roving arrow-key focus.
-/// Children use [`radio_segment`]; Rune's focus group auto-activates radios on arrow/Home/End
-/// moves and keeps one Tab stop for the group.
-pub fn segmented_radio_group(k: &Kit, label: &str) -> El {
-    segmented(k)
-        .role("radiogroup")
-        .label(label.to_string())
-        .focus_group()
-}
-
-/// One 32-point-tall radio segment with a visible focus ring, checked state and Enter/Space
-/// activation for group settings such as row density.
-pub fn radio_segment<S: 'static>(
-    k: &Kit,
-    label: impl Into<String>,
-    selected: bool,
-    key: impl Into<String>,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let label = label.into();
-    let key = key.into();
-    let base = row()
-        .h(32.0)
-        .px(12.0)
-        .center()
-        .radius(k.radius.md)
-        .fill(if selected {
-            k.c.bg_base
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if selected {
-                k.c.border_base
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .child(text(label.clone()).font(k.ty.ui_medium).color(if selected {
-            k.c.text_base
-        } else {
-            k.c.text_muted
-        }));
-    let press = Rc::new(on_press);
-    let pointer = Rc::clone(&press);
-    let key_press = Rc::clone(&press);
-    k.interactive(base)
-        .key(key)
-        .role("radio")
-        .label(label)
-        .checked(selected)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, k.c.border_focus)
-        .on_press(move |s: &mut S| pointer(s))
-        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
-            {
-                key_press(s);
-                true
-            } else {
-                false
-            }
-        })
-}
-
-/// A compact mutually exclusive choice with a leading icon. Wide headers keep the short label;
-/// compact headers drop it and rely on the tooltip while preserving the same key.
-pub fn segment_icon_button<S: 'static>(
-    k: &Kit,
-    glyph: &'static Icon,
-    label: impl Into<String>,
-    show_label: bool,
-    selected: bool,
-    key: impl Into<String>,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let label = label.into();
-    let key = key.into();
-    let fg = if selected {
-        k.c.text_base
-    } else {
-        k.c.text_muted
-    };
-    let mut base = row()
-        .h(24.0)
-        .px(if show_label { 8.0 } else { 6.0 })
-        .center()
-        .gap(4.0)
-        .radius(k.radius.sm + 2.0)
-        .fill(if selected {
-            k.c.bg_base
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if selected {
-                k.c.border_base
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .child(icon(glyph, 11.0).color(fg));
-    if show_label {
-        base = base.child(text(label.clone()).font(k.ty.small_medium).color(fg));
-    }
-    let press = Rc::new(on_press);
-    let pointer = Rc::clone(&press);
-    let key_press = Rc::clone(&press);
-    k.interactive(base.key(key))
-        .hit_slop_xy(
-            if show_label {
-                0.0
-            } else {
-                hit_slop_to_min(23.0)
-            },
-            0.0,
-        )
-        .role("tab")
-        .label(label.clone())
-        .help(label)
-        .checked(selected)
-        .focusable(true)
-        .focus_ring(2.0, -2.0, k.c.border_focus)
-        .on_press(move |s: &mut S| pointer(s))
-        .on_key(move |s: &mut S, ev: &rune::KeyEvent, _: &mut rune::Tx| {
-            if ev.key == rune::Key::Enter || matches!(&ev.key, rune::Key::Text(text) if text == " ")
-            {
-                key_press(s);
-                true
-            } else {
-                false
-            }
-        })
-}
-
-/// A standalone on/off chip sized to match [`segment_button`] in a compact header.
-pub fn chip_compact<S: 'static>(
-    k: &Kit,
-    label: impl Into<String>,
-    selected: bool,
-    on_press: impl Fn(&mut S) + 'static,
-) -> El {
-    let label = label.into();
-    let base = row()
-        .h(24.0)
-        .px(8.0)
-        .center()
-        .radius(k.radius.sm + 2.0)
         .border(
             1.0,
             if selected {

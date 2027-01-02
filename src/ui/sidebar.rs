@@ -8,8 +8,9 @@ use std::rc::Rc;
 
 use rune::{Color, Cursor, Drag, El, Phase, ScrollSpec, Tx, col, el, icon, row, text};
 use rune_kit::{
-    ControlSize, IconButton, IconButtonVariant, Kit, Placement, ScrollBar, SortableHitPolicy,
-    SortableItem, SortableKeyboardMode, SortableList, SortableMove, popover, watch_scroll_viewport,
+    ControlSize, IconButton, IconButtonVariant, Kit, Placement, ScrollBar, SegmentedControl,
+    SortableHitPolicy, SortableItem, SortableKeyboardMode, SortableList, SortableMove, popover,
+    watch_scroll_viewport,
 };
 
 use super::brand_leading;
@@ -225,6 +226,23 @@ fn project_list(s: &State, k: &Kit, views: &[crate::state::SidebarProjectView<'_
         .build(k)
 }
 
+/// The All / Pinned repository facets shared by the expanded header and the rail jump list.
+fn sidebar_repo_facets(s: &State, k: &Kit, key: Option<&str>) -> El {
+    let labels = ["All", "Pinned"];
+    let mut control = SegmentedControl::new(&labels, Some(usize::from(s.sidebar_pinned_only)))
+        .label("Repository filter")
+        .as_tabs()
+        .fit()
+        .scrolls(false)
+        .segment_key(0, "sidebar-filter-all")
+        .segment_key(1, "sidebar-filter-pinned")
+        .on_pick(move |s: &mut State, index, _| s.sidebar_pinned_only = index == 1);
+    if let Some(key) = key {
+        control = control.key(key);
+    }
+    compact_text_segmented(k, control, &labels)
+}
+
 fn repositories_header(
     s: &State,
     k: &Kit,
@@ -263,24 +281,7 @@ fn repositories_header(
                     .mr(4.0),
             );
         }
-        row = row.child(
-            segmented_compact(k)
-                .key("sidebar-repo-facets")
-                .child(segment_button(
-                    k,
-                    "All",
-                    !s.sidebar_pinned_only,
-                    "sidebar-filter-all",
-                    |s: &mut State| s.sidebar_pinned_only = false,
-                ))
-                .child(segment_button(
-                    k,
-                    "Pinned",
-                    s.sidebar_pinned_only,
-                    "sidebar-filter-pinned",
-                    |s: &mut State| s.sidebar_pinned_only = true,
-                )),
-        );
+        row = row.child(sidebar_repo_facets(s, k, Some("sidebar-repo-facets")));
     }
     row
 }
@@ -1760,23 +1761,7 @@ pub(crate) fn rail_repos_popover(s: &State, k: &Kit) -> El {
                             .color(k.c.text_faint)
                             .mr(4.0),
                     )
-                    .child(
-                        segmented_compact(k)
-                            .child(segment_button(
-                                k,
-                                "All",
-                                !s.sidebar_pinned_only,
-                                "sidebar-filter-all",
-                                |s: &mut State| s.sidebar_pinned_only = false,
-                            ))
-                            .child(segment_button(
-                                k,
-                                "Pinned",
-                                s.sidebar_pinned_only,
-                                "sidebar-filter-pinned",
-                                |s: &mut State| s.sidebar_pinned_only = true,
-                            )),
-                    )
+                    .child(sidebar_repo_facets(s, k, None))
             }
         })
         .child(popover::fit_scroll(list).grow(1.0));

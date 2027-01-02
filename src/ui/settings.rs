@@ -2,8 +2,8 @@
 
 use rune::{El, ScrollSpec, TextEdit, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, ControlSize, CopyButton, Field, Kit, ScrollBar, Spinner, Switch,
-    TextInput,
+    Button, ButtonVariant, ControlSize, CopyButton, Field, Kit, ScrollBar, SegmentedControl,
+    Spinner, Switch, TextInput,
 };
 
 use super::components::*;
@@ -398,166 +398,152 @@ fn diff_defaults_section(s: &State, k: &Kit) -> El {
 }
 
 fn diff_thread_filter_choices(s: &State, k: &Kit) -> El {
-    let mut group = segmented(k);
-    for choice in crate::comments::PrThreadFilter::ALL {
-        group = group.child(segment_button(
-            k,
-            choice.label(),
-            s.diff_defaults.thread_filter == choice,
+    let choices = crate::comments::PrThreadFilter::ALL;
+    let labels = choices.map(|choice| choice.label());
+    let selected = choices
+        .iter()
+        .position(|choice| *choice == s.diff_defaults.thread_filter);
+    let mut control = SegmentedControl::new(&labels, selected)
+        .key("settings-diff-thread-filter")
+        .label("Default comment filter")
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some(choice) = choices.get(index).copied() {
+                s.set_diff_default_thread_filter(choice);
+            }
+        });
+    for (index, choice) in choices.into_iter().enumerate() {
+        control = control.segment_key(
+            index,
             format!("settings-diff-thread-filter-{}", choice.key()),
-            move |s: &mut State| s.set_diff_default_thread_filter(choice),
-        ));
+        );
     }
-    group
+    settings_small_segmented(k, control, &labels)
 }
 
 fn diff_content_choices(s: &State, k: &Kit) -> El {
-    let mut group = segmented(k);
-    for (choice, label) in [
+    let choices = [
         (DiffContentMode::Diff, "Diff"),
         (DiffContentMode::File, "Whole file"),
-    ] {
-        group = group.child(segment_button(
-            k,
-            label,
-            s.diff_defaults.content_mode == choice,
-            format!("settings-diff-content-{}", choice.as_str()),
-            move |s: &mut State| s.set_diff_default_content_mode(choice),
-        ));
+    ];
+    let labels = [choices[0].1, choices[1].1];
+    let selected = choices
+        .iter()
+        .position(|(choice, _)| *choice == s.diff_defaults.content_mode);
+    let mut control = SegmentedControl::new(&labels, selected)
+        .key("settings-diff-content")
+        .label("Default diff view")
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some((choice, _)) = choices.get(index).copied() {
+                s.set_diff_default_content_mode(choice);
+            }
+        });
+    for (index, (choice, _)) in choices.into_iter().enumerate() {
+        control = control.segment_key(index, format!("settings-diff-content-{}", choice.as_str()));
     }
-    group
+    settings_small_segmented(k, control, &labels)
 }
 
 fn diff_layout_choices(s: &State, k: &Kit) -> El {
-    let mut group = segmented(k);
-    for (choice, label) in [
+    let choices = [
         (DiffLayout::Unified, "Unified"),
         (DiffLayout::SideBySide, "Split"),
-    ] {
-        group = group.child(segment_button(
-            k,
-            label,
-            s.diff_defaults.layout == choice,
-            format!("settings-diff-layout-{}", choice.as_str()),
-            move |s: &mut State| s.set_diff_default_layout(choice),
-        ));
+    ];
+    let labels = [choices[0].1, choices[1].1];
+    let selected = choices
+        .iter()
+        .position(|(choice, _)| *choice == s.diff_defaults.layout);
+    let mut control = SegmentedControl::new(&labels, selected)
+        .key("settings-diff-layout")
+        .label("Default diff layout")
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some((choice, _)) = choices.get(index).copied() {
+                s.set_diff_default_layout(choice);
+            }
+        });
+    for (index, (choice, _)) in choices.into_iter().enumerate() {
+        control = control.segment_key(index, format!("settings-diff-layout-{}", choice.as_str()));
     }
-    group
+    settings_small_segmented(k, control, &labels)
 }
 
 fn theme_choices(k: &Kit, current: ThemeChoice) -> El {
-    let mut group = segmented(k);
-    for choice in [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark] {
-        group = group.child(theme_segment(k, choice, current == choice));
+    let choices = [ThemeChoice::System, ThemeChoice::Light, ThemeChoice::Dark];
+    let labels = choices.map(ThemeChoice::label);
+    let selected = choices.iter().position(|choice| *choice == current);
+    let mut control = SegmentedControl::new(&labels, selected)
+        .key("settings-theme")
+        .label("Theme")
+        .on_pick(move |s: &mut State, index, tx| {
+            if let Some(choice) = choices.get(index).copied() {
+                s.set_theme(choice, tx);
+            }
+        });
+    for (index, choice) in choices.into_iter().enumerate() {
+        control = control
+            .segment_key(index, format!("settings-theme-{}", choice.as_str()))
+            .help(index, format!("Use the {} theme", choice.label()));
     }
-    group
-}
-
-fn theme_segment(k: &Kit, choice: ThemeChoice, selected: bool) -> El {
-    let base = row()
-        .h(k.text_size(28.0))
-        .px(12.0)
-        .center()
-        .radius(k.radius.md)
-        .fill(if selected {
-            k.c.bg_base
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if selected {
-                k.c.border_base
-            } else {
-                rune::Color::TRANSPARENT
-            },
-        )
-        .child(
-            text(choice.label())
-                .font(k.ty.ui_medium)
-                .color(if selected {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                }),
-        );
-    k.interactive(base)
-        .key(format!("settings-theme-{}", choice.as_str()))
-        .on_press(move |s: &mut State, tx: &mut rune::Tx| s.set_theme(choice, tx))
-        .help(format!("Use the {} theme", choice.label()))
+    settings_segmented(k, control, &labels)
 }
 
 fn text_scale_choices(k: &Kit, current: TextScaleChoice) -> El {
-    let mut group = segmented(k).key("settings-text-scale");
-    for choice in TextScaleChoice::ALL {
-        group = group.child(text_scale_segment(k, choice, current == choice));
+    let choices = TextScaleChoice::ALL;
+    let labels = choices.map(TextScaleChoice::label);
+    let selected = choices.iter().position(|choice| *choice == current);
+    let mut control = SegmentedControl::new(&labels, selected)
+        .key("settings-text-scale")
+        .label("Text size")
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some(choice) = choices.get(index).copied() {
+                s.set_text_scale(choice);
+            }
+        });
+    for (index, choice) in choices.into_iter().enumerate() {
+        control = control
+            .segment_key(index, format!("settings-text-scale-{}", choice.as_str()))
+            .help(index, choice.description());
     }
-    group
-}
-
-fn text_scale_segment(k: &Kit, choice: TextScaleChoice, selected: bool) -> El {
-    let base = row()
-        .h(k.text_size(28.0))
-        .px(12.0)
-        .center()
-        .radius(k.radius.md)
-        .fill(if selected {
-            k.c.bg_base
-        } else {
-            rune::Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if selected {
-                k.c.border_base
-            } else {
-                rune::Color::TRANSPARENT
-            },
-        )
-        .child(
-            text(choice.label())
-                .font(k.ty.ui_medium)
-                .color(if selected {
-                    k.c.text_base
-                } else {
-                    k.c.text_muted
-                }),
-        );
-    k.interactive(base)
-        .key(format!("settings-text-scale-{}", choice.as_str()))
-        .on_press(move |s: &mut State| s.set_text_scale(choice))
-        .help(choice.description())
+    settings_segmented(k, control, &labels)
 }
 
 fn density_choices(s: &State, k: &Kit) -> El {
-    let mut group = segmented_radio_group(k, "Row density").key("settings-density");
-    for choice in Density::ALL {
-        group = group.child(
-            radio_segment(
-                k,
-                choice.label(),
-                s.density == choice,
-                format!("settings-density-{}", choice.as_str()),
-                move |s: &mut State| s.set_density(choice),
-            )
-            .help(choice.description()),
-        );
+    let choices = Density::ALL;
+    let labels = choices.map(Density::label);
+    let selected = choices.iter().position(|choice| *choice == s.density);
+    let mut control = SegmentedControl::new(&labels, selected)
+        .key("settings-density")
+        .label("Row density")
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some(choice) = choices.get(index).copied() {
+                s.set_density(choice);
+            }
+        });
+    for (index, choice) in choices.into_iter().enumerate() {
+        control = control
+            .segment_key(index, format!("settings-density-{}", choice.as_str()))
+            .help(index, choice.description());
     }
-    group
+    settings_large_segmented(k, control, &labels)
 }
 
 fn startup_choices(s: &State, k: &Kit) -> El {
-    let mut group = segmented(k);
-    for choice in [StartupScreen::Restore, StartupScreen::Dashboard] {
-        group = group.child(segment_button(
-            k,
-            choice.label(),
-            s.startup_screen == choice,
-            format!("settings-startup-{}", choice.as_str()),
-            move |s: &mut State| s.set_startup_screen(choice),
-        ));
+    let choices = [StartupScreen::Restore, StartupScreen::Dashboard];
+    let labels = choices.map(StartupScreen::label);
+    let selected = choices
+        .iter()
+        .position(|choice| *choice == s.startup_screen);
+    let mut control = SegmentedControl::new(&labels, selected)
+        .key("settings-startup-choice")
+        .label("When DevBridge opens")
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some(choice) = choices.get(index).copied() {
+                s.set_startup_screen(choice);
+            }
+        });
+    for (index, choice) in choices.into_iter().enumerate() {
+        control = control.segment_key(index, format!("settings-startup-{}", choice.as_str()));
     }
-    group
+    settings_track(k, settings_small_segmented(k, control, &labels))
 }
 
 fn status_marker(k: &Kit, status: &str, tone: Tone) -> El {
@@ -2268,20 +2254,29 @@ fn rest_connection(s: &State, k: &Kit) -> El {
                 .child(status_marker(k, status, tone)),
         );
 
-    let mut methods = segmented(k);
-    for (method, key) in [
+    let choices = [
         (AuthMethod::AzureCli, "settings-auth-azure-cli"),
         (AuthMethod::Pat, "settings-auth-pat"),
-    ] {
-        methods = methods.child(segment_button(
-            k,
-            method.label(),
-            s.auth_method == method,
-            key,
-            move |s: &mut State| s.set_auth_method(method),
-        ));
+    ];
+    let labels = [choices[0].0.label(), choices[1].0.label()];
+    let selected = choices
+        .iter()
+        .position(|(method, _)| *method == s.auth_method);
+    let mut methods = SegmentedControl::new(&labels, selected)
+        .key("settings-auth-method")
+        .label("Authentication method")
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some((method, _)) = choices.get(index).copied() {
+                s.set_auth_method(method);
+            }
+        });
+    for (index, (_, key)) in choices.into_iter().enumerate() {
+        methods = methods.segment_key(index, key);
     }
-    card = card.child(methods);
+    card = card.child(settings_track(
+        k,
+        settings_small_segmented(k, methods, &labels),
+    ));
 
     if s.auth_method == AuthMethod::AzureCli {
         card = cli_connection_actions(s, k, card);

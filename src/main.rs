@@ -20467,14 +20467,24 @@ mod tests {
     }
     #[test]
     fn diff_view_controls_share_segmented_style_and_selection_at_both_sizes() {
-        let color_of = |runtime: &Runtime<State>, key: &str| {
-            runtime
-                .elements()
-                .into_iter()
-                .rev()
-                .find(|element| element.key.as_deref() == Some(key) && !element.exiting)
-                .map(|element| element.fill)
-                .unwrap_or_else(|| panic!("{key}"))
+        let selected = |runtime: &Runtime<State>, key: &str| {
+            a11y_states(&runtime.accessibility_json(), key)
+                .iter()
+                .any(|state| state == "selected")
+        };
+        let has_indicator = |runtime: &Runtime<State>, group: &str| {
+            let elements = runtime.elements();
+            let root = elements
+                .iter()
+                .find(|element| element.key.as_deref() == Some(group) && !element.exiting)
+                .unwrap_or_else(|| panic!("{group}"));
+            elements.iter().any(|element| {
+                element.key.as_deref() == Some("indicator")
+                    && !element.exiting
+                    && element.path.starts_with(&root.path)
+                    && element.path.as_bytes().get(root.path.len()) == Some(&b'/')
+                    && element.fill != rune::Color::TRANSPARENT
+            })
         };
         let same_height = |runtime: &Runtime<State>, keys: &[&str], size: (f32, f32), label| {
             let heights: Vec<f32> = keys.iter().map(|key| keyed_rect(runtime, key)[3]).collect();
@@ -20508,24 +20518,13 @@ mod tests {
                 size,
                 "browser mode",
             );
-            assert_ne!(
-                color_of(&runtime, "diff-list-changes"),
-                rune::Color::TRANSPARENT
-            );
-            assert_eq!(
-                color_of(&runtime, "diff-list-source"),
-                rune::Color::TRANSPARENT
-            );
+            assert!(has_indicator(&runtime, "diff-browser-mode"), "{size:?}");
+            assert!(selected(&runtime, "diff-list-changes"), "{size:?}");
+            assert!(!selected(&runtime, "diff-list-source"), "{size:?}");
             click(&mut runtime, "diff-list-source");
             settle(&mut runtime);
-            assert_ne!(
-                color_of(&runtime, "diff-list-source"),
-                rune::Color::TRANSPARENT
-            );
-            assert_eq!(
-                color_of(&runtime, "diff-list-changes"),
-                rune::Color::TRANSPARENT
-            );
+            assert!(selected(&runtime, "diff-list-source"), "{size:?}");
+            assert!(!selected(&runtime, "diff-list-changes"), "{size:?}");
             click(&mut runtime, "diff-list-changes");
             settle(&mut runtime);
 
@@ -20551,25 +20550,14 @@ mod tests {
                 size,
                 "file view",
             );
-            assert_ne!(
-                color_of(&runtime, "diff-content-diff"),
-                rune::Color::TRANSPARENT
-            );
-            assert_eq!(
-                color_of(&runtime, "diff-content-file"),
-                rune::Color::TRANSPARENT
-            );
+            assert!(has_indicator(&runtime, "diff-content-mode"), "{size:?}");
+            assert!(selected(&runtime, "diff-content-diff"), "{size:?}");
+            assert!(!selected(&runtime, "diff-content-file"), "{size:?}");
 
             click(&mut runtime, "diff-content-file");
             settle(&mut runtime);
-            assert_ne!(
-                color_of(&runtime, "diff-content-file"),
-                rune::Color::TRANSPARENT
-            );
-            assert_eq!(
-                color_of(&runtime, "diff-content-diff"),
-                rune::Color::TRANSPARENT
-            );
+            assert!(selected(&runtime, "diff-content-file"), "{size:?}");
+            assert!(!selected(&runtime, "diff-content-diff"), "{size:?}");
             click(&mut runtime, "diff-content-diff");
             settle(&mut runtime);
 
@@ -50396,6 +50384,378 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             runtime.frame(1.0 / 60.0);
             assert_eq!(runtime.state.density, state::Density::Compact, "{size:?}");
             assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn native_segmented_settings_controls_expose_radio_semantics_and_keyboard_activation() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::settings, size);
+            runtime.update(|_, tx| tx.scroll_into_view("settings-appearance"));
+            runtime.frame(1.0 / 60.0);
+
+            let check_group = |key: &str, name: &str| {
+                let a11y = runtime.accessibility_json();
+                let group = a11y_find(&a11y, key)
+                    .unwrap_or_else(|| panic!("{size:?} missing {key} radio group"));
+                assert_eq!(
+                    group["role"].as_str(),
+                    Some("radio-group"),
+                    "{size:?} {key}"
+                );
+                assert_eq!(group["name"].as_str(), Some(name), "{size:?} {key}");
+            };
+            check_group("settings-theme", "Theme");
+            check_group("settings-text-scale", "Text size");
+            check_group("settings-density", "Row density");
+            check_group("settings-diff-content", "Default diff view");
+            check_group("settings-diff-layout", "Default diff layout");
+            check_group("settings-diff-thread-filter", "Default comment filter");
+            check_group("settings-startup-choice", "When DevBridge opens");
+
+            for (key, label, checked) in [
+                ("settings-theme-system", "System", false),
+                ("settings-theme-light", "Light", false),
+                ("settings-theme-dark", "Dark", true),
+                ("settings-text-scale-system", "System", true),
+                ("settings-text-scale-125", "125%", false),
+                ("settings-density-comfortable", "Comfortable", true),
+                ("settings-density-compact", "Compact", false),
+                ("settings-diff-content-diff", "Diff", true),
+                ("settings-diff-content-file", "Whole file", false),
+                ("settings-diff-layout-unified", "Unified", true),
+                ("settings-diff-layout-split", "Split", false),
+                ("settings-diff-thread-filter-all", "All", true),
+                ("settings-diff-thread-filter-mine", "Mine", false),
+                ("settings-startup-restore", "Restore last screen", true),
+                ("settings-startup-dashboard", "Open Dashboard", false),
+            ] {
+                assert_eq!(element_role(&runtime, key), Some("radio"), "{size:?} {key}");
+                assert_eq!(
+                    element_label(&runtime, key).as_deref(),
+                    Some(label),
+                    "{size:?} {key}"
+                );
+                assert_eq!(
+                    a11y_states(&runtime.accessibility_json(), key)
+                        .iter()
+                        .any(|state| state == "checked"),
+                    checked,
+                    "{size:?} {key} checked state"
+                );
+            }
+
+            // Arrow keys move focus and selection together, and persist the choice.
+            runtime.update(|_, tx| tx.focus("settings-theme-system", false));
+            runtime.frame(1.0 / 60.0);
+            press(&mut runtime, plain_key(rune::Key::Right));
+            assert_eq!(runtime.state.theme, state::ThemeChoice::Light, "{size:?}");
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("settings-theme-light"),
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime.state.db.pref("theme").unwrap().as_deref(),
+                Some("light"),
+                "{size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Left));
+            assert_eq!(runtime.state.theme, state::ThemeChoice::System, "{size:?}");
+
+            // Enter/Space on a focused radio activates it without a pointer click.
+            runtime.update(|_, tx| tx.focus("settings-startup-dashboard", false));
+            runtime.frame(1.0 / 60.0);
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert_eq!(
+                runtime.state.startup_screen,
+                state::StartupScreen::Dashboard,
+                "{size:?}"
+            );
+            runtime.update(|_, tx| tx.focus("settings-text-scale-125", false));
+            runtime.frame(1.0 / 60.0);
+            press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+            assert_eq!(
+                runtime.state.text_scale,
+                state::TextScaleChoice::Percent125,
+                "{size:?}"
+            );
+            assert_eq!(
+                runtime.state.db.pref("text_scale").unwrap().as_deref(),
+                Some("125"),
+                "{size:?}"
+            );
+            assert!(runtime.state.shared.drain().is_empty(), "{size:?}");
+        }
+
+        let connections = render_sized(fixtures::settings_connections, (1040.0, 680.0));
+        let a11y = connections.accessibility_json();
+        let group = a11y_find(&a11y, "settings-auth-method").expect("auth radio group");
+        assert_eq!(group["role"].as_str(), Some("radio-group"));
+        assert_eq!(group["name"].as_str(), Some("Authentication method"));
+        for (key, label, checked) in [
+            ("settings-auth-azure-cli", "Azure CLI", true),
+            ("settings-auth-pat", "Personal access token", false),
+        ] {
+            assert_eq!(element_role(&connections, key), Some("radio"), "{key}");
+            assert_eq!(
+                element_label(&connections, key).as_deref(),
+                Some(label),
+                "{key}"
+            );
+            assert_eq!(
+                a11y_states(&connections.accessibility_json(), key)
+                    .iter()
+                    .any(|state| state == "checked"),
+                checked,
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_segmented_tabs_and_radios_keep_roles_roving_focus_and_activation() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            // Diff browser and file view tabs.
+            let mut diff = render_sized(fixtures::diff_viewer, size);
+            if size.0 < 1180.0 {
+                click(&mut diff, "diff-files-toggle");
+            }
+            let a11y = diff.accessibility_json();
+            let group = a11y_find(&a11y, "diff-browser-mode").expect("browser mode tablist");
+            assert_eq!(group["role"].as_str(), Some("tab-list"), "{size:?}");
+            assert_eq!(
+                group["name"].as_str(),
+                Some("File browser mode"),
+                "{size:?}"
+            );
+            for (key, label, selected) in [
+                ("diff-list-changes", "Changes", true),
+                ("diff-list-source", "Source", false),
+            ] {
+                assert_eq!(element_role(&diff, key), Some("tab"), "{size:?} {key}");
+                assert_eq!(
+                    element_label(&diff, key).as_deref(),
+                    Some(label),
+                    "{size:?} {key}"
+                );
+                assert_eq!(
+                    a11y_states(&diff.accessibility_json(), key)
+                        .iter()
+                        .any(|state| state == "selected"),
+                    selected,
+                    "{size:?} {key} selected state"
+                );
+            }
+            diff.update(|_, tx| tx.focus("diff-list-changes", true));
+            diff.frame(1.0 / 60.0);
+            press(&mut diff, plain_key(rune::Key::Right));
+            assert_eq!(
+                diff.state.diff_view.as_ref().expect("diff").list_mode,
+                crate::state::DiffListMode::Source,
+                "{size:?}"
+            );
+            assert_eq!(
+                diff.presented_focus_key(),
+                Some("diff-list-source"),
+                "{size:?}"
+            );
+            if size.0 < 1180.0 {
+                click(&mut diff, "diff-files-close");
+                settle(&mut diff);
+            }
+            let a11y = diff.accessibility_json();
+            let group = a11y_find(&a11y, "diff-content-mode").expect("content mode tablist");
+            assert_eq!(group["role"].as_str(), Some("tab-list"), "{size:?}");
+            assert_eq!(group["name"].as_str(), Some("File view"), "{size:?}");
+            for (key, label, selected) in [
+                ("diff-content-diff", "Diff", true),
+                ("diff-content-file", "Whole file", false),
+            ] {
+                assert_eq!(element_role(&diff, key), Some("tab"), "{size:?} {key}");
+                assert_eq!(
+                    element_label(&diff, key).as_deref(),
+                    Some(label),
+                    "{size:?} {key}"
+                );
+                assert_eq!(
+                    a11y_states(&diff.accessibility_json(), key)
+                        .iter()
+                        .any(|state| state == "selected"),
+                    selected,
+                    "{size:?} {key} selected state"
+                );
+            }
+            diff.update(|_, tx| tx.focus("diff-content-file", true));
+            diff.frame(1.0 / 60.0);
+            press(&mut diff, plain_key(rune::Key::Enter));
+            assert_eq!(
+                diff.state.diff_view.as_ref().expect("diff").content_mode,
+                state::DiffContentMode::File,
+                "{size:?}"
+            );
+
+            // Repository commit diff layout and wrap tabs.
+            let mut commit = render_sized(fixtures::repository_commit_diff, size);
+            let a11y = commit.accessibility_json();
+            let layout = a11y_find(&a11y, "repo-commit-diff-layout").expect("layout tablist");
+            assert_eq!(layout["role"].as_str(), Some("tab-list"));
+            assert_eq!(layout["name"].as_str(), Some("Diff layout"));
+            let repo = commit.state.selected_repo_ref().expect("repo").clone();
+            commit.update(|_, tx| tx.focus("repo-commit-diff-unified", true));
+            commit.frame(1.0 / 60.0);
+            press(&mut commit, plain_key(rune::Key::Right));
+            assert_eq!(
+                commit
+                    .state
+                    .repo_commits(&repo)
+                    .expect("commits")
+                    .diff_layout,
+                state::DiffLayout::SideBySide,
+                "{size:?}"
+            );
+            assert_eq!(
+                commit.presented_focus_key(),
+                Some("repo-commit-diff-split"),
+                "{size:?}"
+            );
+            commit.update(|_, tx| tx.focus("repo-commit-diff-wrap", true));
+            commit.frame(1.0 / 60.0);
+            press(&mut commit, plain_key(rune::Key::Text(" ".into())));
+            assert!(
+                !commit.state.repo_commits(&repo).expect("commits").wraps(),
+                "{size:?}"
+            );
+
+            // Branches / tags tabs.
+            let mut branches = render_sized(fixtures::repository_branches, size);
+            let a11y = branches.accessibility_json();
+            let tabs = a11y_find(&a11y, "repo-branches-tabs").expect("branches tablist");
+            assert_eq!(tabs["role"].as_str(), Some("tab-list"));
+            assert_eq!(tabs["name"].as_str(), Some("Branches and tags"));
+            let repo = branches.state.selected_repo_ref().expect("repo").clone();
+            branches.update(|_, tx| tx.focus("repo-branches-tab-branches", true));
+            branches.frame(1.0 / 60.0);
+            press(&mut branches, plain_key(rune::Key::Right));
+            assert_eq!(
+                branches
+                    .state
+                    .repo_branch_list(&repo)
+                    .expect("branches")
+                    .tab,
+                crate::explorer::RepoBranchesTab::Tags,
+                "{size:?}"
+            );
+            assert_eq!(
+                branches.presented_focus_key(),
+                Some("repo-branches-tab-tags"),
+                "{size:?}"
+            );
+
+            // Sidebar repository facets.
+            let mut dashboard = render_sized(fixtures::dashboard, size);
+            let a11y = dashboard.accessibility_json();
+            let facets = a11y_find(&a11y, "sidebar-repo-facets").expect("facets tablist");
+            assert_eq!(facets["role"].as_str(), Some("tab-list"));
+            assert_eq!(facets["name"].as_str(), Some("Repository filter"));
+            dashboard.update(|_, tx| tx.focus("sidebar-filter-all", true));
+            dashboard.frame(1.0 / 60.0);
+            press(&mut dashboard, plain_key(rune::Key::Right));
+            assert!(dashboard.state.sidebar_pinned_only, "{size:?}");
+            assert_eq!(
+                dashboard.presented_focus_key(),
+                Some("sidebar-filter-pinned"),
+                "{size:?}"
+            );
+
+            // Pipeline status tabs.
+            let mut pipelines = render_sized(fixtures::pipelines_overview, size);
+            let a11y = pipelines.accessibility_json();
+            let status = a11y_find(&a11y, "pipeline-status-filter").expect("status tablist");
+            assert_eq!(status["role"].as_str(), Some("tab-list"));
+            assert_eq!(status["name"].as_str(), Some("Run status"));
+            pipelines.update(|_, tx| tx.focus("pipeline-status-all", true));
+            pipelines.frame(1.0 / 60.0);
+            press(&mut pipelines, plain_key(rune::Key::Right));
+            assert_eq!(
+                pipelines.state.pipeline_status,
+                crate::state::PipelineStatusFilter::Failed,
+                "{size:?}"
+            );
+            assert_eq!(
+                pipelines.presented_focus_key(),
+                Some("pipeline-status-failed"),
+                "{size:?}"
+            );
+        }
+
+        // Jira follow-up targets are a radio group and unavailable targets stay disabled.
+        let mut jira = render_sized(fixtures::pr_jira_followup_targets, (1360.0, 860.0));
+        let a11y = jira.accessibility_json();
+        let target = a11y_find(&a11y, "jira-followup-targets-PROJ-41851").expect("target radios");
+        assert_eq!(target["role"].as_str(), Some("radio-group"));
+        assert_eq!(
+            target["name"].as_str(),
+            Some("Transition target for PROJ-41851")
+        );
+        assert_eq!(
+            element_role(&jira, "jira-followup-target-PROJ-41851-fixed"),
+            Some("radio")
+        );
+        assert!(
+            a11y_states(
+                &jira.accessibility_json(),
+                "jira-followup-target-PROJ-41851-fixed"
+            )
+            .iter()
+            .any(|state| state == "checked")
+        );
+        jira.update(|s, _| {
+            if let Some(issue) = s.jira_issues.get_mut("PROJ-41851") {
+                issue.status = "Done".into();
+            }
+        });
+        jira.frame(1.0 / 60.0);
+        assert!(disabled(&jira, "jira-followup-target-PROJ-41851-done"));
+        jira.update(|_, tx| tx.focus("jira-followup-target-PROJ-41851-fixed", true));
+        jira.frame(1.0 / 60.0);
+        press(&mut jira, plain_key(rune::Key::Left));
+        assert_eq!(
+            jira.state
+                .pr_action
+                .as_ref()
+                .and_then(|action| action.jira_followup.targets.get("PROJ-41851"))
+                .copied(),
+            Some(crate::jira::JiraFollowupTarget::Fixed),
+            "the disabled target is skipped by roving focus"
+        );
+    }
+
+    #[test]
+    fn native_segmented_controls_fit_both_themes_sizes_and_text_scales() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                for scale in [1.0, 1.25] {
+                    for (name, scene) in [
+                        ("settings", fixtures::settings as fn(&mut State)),
+                        ("diff-image", fixtures::diff_viewer_image),
+                        ("repo-commit-diff", fixtures::repository_commit_diff),
+                        ("repo-branches", fixtures::repository_branches),
+                        ("jira-targets", fixtures::pr_jira_followup_targets),
+                    ] {
+                        let runtime = render_a11y(scene, size, scale, false, theme);
+                        let problems = text_fit_problems(&runtime);
+                        assert!(
+                            problems.is_empty(),
+                            "{name} clips text at {theme:?} {size:?} {scale}x: {problems:#?}"
+                        );
+                        assert!(
+                            runtime.state.shared.drain().is_empty(),
+                            "{name} starts no work at {theme:?} {size:?} {scale}x"
+                        );
+                    }
+                }
+            }
         }
     }
 

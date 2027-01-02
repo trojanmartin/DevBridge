@@ -6,8 +6,8 @@ use std::rc::Rc;
 use rune::{Color, El, ScrollSpec, Shadow, SurfaceFit, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxOption, ComboboxState, ControlSize, CopyButton,
-    IconButton, IconButtonVariant, Kit, Placement, ScrollBar, Spinner, TextArea, TextInput,
-    popover,
+    IconButton, IconButtonVariant, Kit, Placement, ScrollBar, SegmentedControl, Spinner, TextArea,
+    TextInput, popover,
 };
 
 use super::components::*;
@@ -5229,39 +5229,49 @@ pub(crate) fn pr_thread_filter_control(
     compact: bool,
     on_select: impl Fn(&mut State, PrThreadFilter) + 'static,
 ) -> El {
+    let choices = PrThreadFilter::ALL;
+    let labels: Vec<String> = choices
+        .iter()
+        .enumerate()
+        .map(|(index, filter)| {
+            if compact {
+                filter.label().to_string()
+            } else {
+                format!("{} {}", filter.label(), counts[index])
+            }
+        })
+        .collect();
+    let selected = choices.iter().position(|filter| *filter == active);
     let on_select = Rc::new(on_select);
-    let mut group = segmented_compact(k)
-        .gap(1.0)
-        .role("tablist")
-        .label("Comment thread filter");
-    for (index, filter) in PrThreadFilter::ALL.into_iter().enumerate() {
-        let press = on_select.clone();
-        let label = if compact {
-            filter.label().to_string()
-        } else {
-            format!("{} {}", filter.label(), counts[index])
-        };
-        group = group.child(
-            segment_button(
-                k,
-                label,
-                filter == active,
-                format!("{prefix}{}", filter.key()),
-                move |s: &mut State| press(s, filter),
-            )
-            .help(format!(
-                "{}: {} {}",
-                filter.label(),
-                counts[index],
-                if counts[index] == 1 {
-                    "thread"
-                } else {
-                    "threads"
-                }
-            )),
-        );
+    let pick = Rc::clone(&on_select);
+    let mut control = SegmentedControl::new(&labels, selected)
+        .label("Comment thread filter")
+        .as_tabs()
+        .fit()
+        .scrolls(false)
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some(filter) = choices.get(index).copied() {
+                pick(s, filter);
+            }
+        });
+    for (index, filter) in choices.into_iter().enumerate() {
+        control = control
+            .segment_key(index, format!("{prefix}{}", filter.key()))
+            .help(
+                index,
+                format!(
+                    "{}: {} {}",
+                    filter.label(),
+                    counts[index],
+                    if counts[index] == 1 {
+                        "thread"
+                    } else {
+                        "threads"
+                    }
+                ),
+            );
     }
-    group
+    compact_text_segmented(k, control, &labels)
 }
 
 fn counts_for_other_filters(counts: [usize; 3], active: PrThreadFilter) -> usize {

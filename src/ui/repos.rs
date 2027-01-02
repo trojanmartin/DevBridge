@@ -6,7 +6,7 @@ use rune::{Color, Cursor, Drag, El, ScrollSpec, SurfaceFit, col, el, icon, row, 
 use rune_kit::syntax::lang_for_path;
 use rune_kit::{
     Button, ButtonVariant, CodeEditor, CodeView, ControlSize, CopyButton, IconButton,
-    IconButtonVariant, Kit, ScrollBar, Spinner, SplitPane, TextInput,
+    IconButtonVariant, Kit, ScrollBar, SegmentedControl, Spinner, SplitPane, TextInput,
 };
 
 use super::components::*;
@@ -3667,63 +3667,59 @@ fn commit_file_preview(
             )
         }
     };
-    let mut toggle = segmented_compact(k).key("repo-commit-diff-layout");
-    toggle = toggle.child(
-        segment_button(
-            k,
-            "Unified",
-            layout == DiffLayout::Unified,
-            "repo-commit-diff-unified",
-            {
-                let repo = repo.clone();
-                move |s: &mut State| s.set_repo_commit_diff_layout(&repo, DiffLayout::Unified)
+    let selected = usize::from(layout == DiffLayout::SideBySide);
+    let pick_repo = repo.clone();
+    let mut toggle = SegmentedControl::new(&["Unified", "Split"], Some(selected))
+        .key("repo-commit-diff-layout")
+        .label("Diff layout")
+        .as_tabs()
+        .fit()
+        .scrolls(false)
+        .segment_key(0, "repo-commit-diff-unified")
+        .segment_key(1, "repo-commit-diff-split")
+        .help(0, "Show old and new code in one column")
+        .help(
+            1,
+            if split_available {
+                "Show old and new code side by side"
+            } else {
+                "Split view is not available for added or deleted files"
             },
         )
-        .help("Show old and new code in one column"),
-    );
-    if split_available {
-        toggle = toggle.child(
-            segment_button(
-                k,
-                "Split",
-                layout == DiffLayout::SideBySide,
-                "repo-commit-diff-split",
-                {
-                    let repo = repo.clone();
-                    move |s: &mut State| {
-                        s.set_repo_commit_diff_layout(&repo, DiffLayout::SideBySide)
-                    }
+        .on_pick(move |s: &mut State, index, _| match index {
+            0 => s.set_repo_commit_diff_layout(&pick_repo, DiffLayout::Unified),
+            1 if split_available => {
+                s.set_repo_commit_diff_layout(&pick_repo, DiffLayout::SideBySide)
+            }
+            _ => {}
+        });
+    if !split_available {
+        toggle = toggle.segment_state(1, rune_kit::State::Disabled);
+    }
+    let toggle = compact_text_segmented(k, toggle, &["Unified", "Split"]);
+    let wrap_repo = repo.clone();
+    let wrap_labels = ["Wrap"];
+    let wrap_toggle = compact_text_segmented(
+        k,
+        SegmentedControl::new(&wrap_labels, wraps.then_some(0))
+            .key("repo-commit-diff-wrap-toggle")
+            .label("Wrap long lines")
+            .as_tabs()
+            .fit()
+            .scrolls(false)
+            .segment_key(0, "repo-commit-diff-wrap")
+            .help(
+                0,
+                if wraps {
+                    "Wrap long code lines inside the pane"
+                } else {
+                    "Unwrap long code lines and scroll horizontally"
                 },
             )
-            .help("Show old and new code side by side"),
-        );
-    } else {
-        toggle = toggle.child(
-            row()
-                .h(24.0)
-                .px(8.0)
-                .center()
-                .radius(k.radius.sm + 2.0)
-                .child(
-                    text("Split")
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint.alpha(0.55)),
-                )
-                .key("repo-commit-diff-split")
-                .help("Split view is not available for added or deleted files"),
-        );
-    }
-    let mut wrap_toggle = segmented_compact(k).key("repo-commit-diff-wrap-toggle");
-    wrap_toggle = wrap_toggle.child(
-        segment_button(k, "Wrap", wraps, "repo-commit-diff-wrap", {
-            let repo = repo.clone();
-            move |s: &mut State| s.toggle_repo_commit_diff_wrap(&repo)
-        })
-        .help(if wraps {
-            "Wrap long code lines inside the pane"
-        } else {
-            "Unwrap long code lines and scroll horizontally"
-        }),
+            .on_pick(move |s: &mut State, _, _| {
+                s.toggle_repo_commit_diff_wrap(&wrap_repo);
+            }),
+        &wrap_labels,
     );
     let mut context_info = row().grow(1.0).min_w(0.0).gap(6.0).center_y().child(
         text(context_label)
@@ -3942,28 +3938,41 @@ fn repo_branches_toolbar(
     state: &RepoBranchesState,
     compact: bool,
 ) -> El {
-    let mut toggle = segmented_compact(k).key("repo-branches-tabs");
-    for tab in RepoBranchesTab::ALL {
-        let count = match tab {
-            RepoBranchesTab::Branches => state.branches.len(),
-            RepoBranchesTab::Tags => state.tags.len(),
-        };
-        let label = if compact {
-            tab.label().to_string()
-        } else {
-            format!("{} {count}", tab.label())
-        };
-        toggle = toggle.child(segment_button(
-            k,
-            label,
-            state.tab == tab,
+    let choices = RepoBranchesTab::ALL;
+    let labels: Vec<String> = choices
+        .iter()
+        .map(|tab| {
+            let count = match tab {
+                RepoBranchesTab::Branches => state.branches.len(),
+                RepoBranchesTab::Tags => state.tags.len(),
+            };
+            if compact {
+                tab.label().to_string()
+            } else {
+                format!("{} {count}", tab.label())
+            }
+        })
+        .collect();
+    let selected = choices.iter().position(|tab| *tab == state.tab);
+    let pick_repo = repo.clone();
+    let mut control = SegmentedControl::new(&labels, selected)
+        .key("repo-branches-tabs")
+        .label("Branches and tags")
+        .as_tabs()
+        .fit()
+        .scrolls(false)
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some(tab) = choices.get(index).copied() {
+                s.select_repo_branch_tab(&pick_repo, tab);
+            }
+        });
+    for (index, tab) in choices.into_iter().enumerate() {
+        control = control.segment_key(
+            index,
             format!("repo-branches-tab-{}", tab.label().to_ascii_lowercase()),
-            {
-                let repo = repo.clone();
-                move |s: &mut State| s.select_repo_branch_tab(&repo, tab)
-            },
-        ));
+        );
     }
+    let toggle = compact_text_segmented(k, control, &labels);
     let loading = state.loading || state.tags_loading || !state.stats_in_flight.is_empty();
     let edit_repo = repo.clone();
     let clear_repo = repo.clone();

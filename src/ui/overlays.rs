@@ -4,7 +4,7 @@ use rune::{ClipboardContent, Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
     DialogMetrics, Field, IconButton, IconButtonVariant, Kit, Placement, RadioItem, RadioSurface,
-    ScrollBar, Spinner, TextArea, TextInput, popover,
+    ScrollBar, SegmentedControl, Spinner, TextArea, TextInput, popover,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -5877,32 +5877,40 @@ fn jira_followup_section(
                                     )),
                             );
                             if opted_in {
-                                let mut picker = segmented_compact(k)
-                                    .key(format!("jira-followup-targets-{key}"));
-                                for candidate in JiraFollowupTarget::ALL {
-                                    let target_key = key.clone();
+                                let choices = JiraFollowupTarget::ALL;
+                                let labels = choices.map(JiraFollowupTarget::status_name);
+                                let selected = choices
+                                    .iter()
+                                    .position(|candidate| *candidate == selected_target);
+                                let target_key = key.clone();
+                                let mut picker = SegmentedControl::new(&labels, selected)
+                                    .key(format!("jira-followup-targets-{key}"))
+                                    .label(format!("Transition target for {key}"))
+                                    .fit()
+                                    .scrolls(false)
+                                    .on_pick(move |s: &mut State, index, _| {
+                                        if let Some(candidate) = choices.get(index).copied() {
+                                            s.set_jira_followup_target(
+                                                surface,
+                                                &target_key,
+                                                candidate,
+                                            );
+                                        }
+                                    });
+                                for (index, candidate) in choices.into_iter().enumerate() {
                                     let candidate_status = candidate.status_name();
                                     let unavailable =
                                         current.eq_ignore_ascii_case(candidate_status);
-                                    picker = picker.child(
-                                        segment_button(
-                                            k,
-                                            candidate_status,
-                                            candidate == selected_target,
+                                    picker = picker
+                                        .segment_key(
+                                            index,
                                             format!(
                                                 "jira-followup-target-{key}-{}",
                                                 candidate_status.to_ascii_lowercase()
                                             ),
-                                            move |s: &mut State| {
-                                                s.set_jira_followup_target(
-                                                    surface,
-                                                    &target_key,
-                                                    candidate,
-                                                )
-                                            },
                                         )
-                                        .disabled(busy || unavailable)
                                         .help(
+                                            index,
                                             if unavailable {
                                                 format!(
                                                     "The issue is already in {candidate_status}"
@@ -5910,10 +5918,14 @@ fn jira_followup_section(
                                             } else {
                                                 format!("Move this issue to {candidate_status}")
                                             },
-                                        ),
-                                    );
+                                        );
+                                    if busy || unavailable {
+                                        picker =
+                                            picker.segment_state(index, rune_kit::State::Disabled);
+                                    }
                                 }
-                                controls = controls.child(picker);
+                                controls =
+                                    controls.child(compact_text_segmented(k, picker, &labels));
                             }
                         }
                     }

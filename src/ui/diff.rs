@@ -22,8 +22,8 @@ use std::rc::Rc;
 use rune::{Color, El, ScrollSpec, SurfaceFit, TextHighlight, col, el, icon, rich, row, text};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, MediaViewer, Placement,
-    ScrollBar, Select, SelectAppearance, Spinner, SplitPane, TextArea, TextInput, ViewerMode,
-    headless, popover,
+    ScrollBar, SegmentedControl, Select, SelectAppearance, Spinner, SplitPane, TextArea, TextInput,
+    ViewerMode, headless, popover,
 };
 
 use super::components::*;
@@ -1692,127 +1692,97 @@ fn source_tree_row(k: &Kit, view: &DiffView, source: &RepoExplorerState, item: &
 }
 
 fn list_mode_controls(k: &Kit, view: &DiffView) -> El {
-    segmented_compact(k)
+    let selected = match view.list_mode {
+        DiffListMode::Changed => 0,
+        DiffListMode::Source => 1,
+    };
+    let control = SegmentedControl::new(&["Changes", "Source"], Some(selected))
         .key("diff-browser-mode")
-        .child(
-            segment_icon_button(
-                k,
-                &icons::FILE,
-                "Changes",
-                false,
-                view.list_mode == DiffListMode::Changed,
-                "diff-list-changes",
-                |s: &mut State| s.set_diff_list_mode(DiffListMode::Changed),
-            )
-            .help("Browse changed files grouped by folder"),
-        )
-        .child(
-            segment_icon_button(
-                k,
-                &icons::REPO,
-                "Source",
-                false,
-                view.list_mode == DiffListMode::Source,
-                "diff-list-source",
-                |s: &mut State| s.set_diff_list_mode(DiffListMode::Source),
-            )
-            .help("Browse the repository at the source commit"),
-        )
+        .label("File browser mode")
+        .as_tabs()
+        .icon_only(true)
+        .icon_size(11.0)
+        .icon_with(0, |ink| icon(&icons::FILE, 11.0).color(ink))
+        .icon_with(1, |ink| icon(&icons::REPO, 11.0).color(ink))
+        .help(0, "Browse changed files grouped by folder")
+        .help(1, "Browse the repository at the source commit")
+        .segment_key(0, "diff-list-changes")
+        .segment_key(1, "diff-list-source")
+        .fit()
+        .scrolls(false)
+        .on_pick(move |s: &mut State, index, _| match index {
+            0 => s.set_diff_list_mode(DiffListMode::Changed),
+            _ => s.set_diff_list_mode(DiffListMode::Source),
+        });
+    compact_segmented(k, control)
 }
 
 fn content_mode_controls(k: &Kit, view: &DiffView, icon_only: bool) -> El {
-    let mut group = segmented_compact(k);
+    let selected = match view.content_mode {
+        DiffContentMode::Diff => 0,
+        DiffContentMode::File => 1,
+    };
+    let mut control = SegmentedControl::new(&["Diff", "Whole file"], Some(selected))
+        .key("diff-content-mode")
+        .label("File view")
+        .as_tabs()
+        .segment_key(0, "diff-content-diff")
+        .segment_key(1, "diff-content-file")
+        .help(0, "Show the unified diff for this file")
+        .help(1, "Show the whole file at the source or base commit")
+        .fit()
+        .scrolls(false)
+        .on_pick(move |s: &mut State, index, _| match index {
+            0 => s.set_diff_content_mode(DiffContentMode::Diff),
+            _ => s.set_diff_content_mode(DiffContentMode::File),
+        });
     if icon_only {
-        return group
-            .child(
-                segment_icon_button(
-                    k,
-                    &icons::DIFF,
-                    "Diff",
-                    false,
-                    view.content_mode == DiffContentMode::Diff,
-                    "diff-content-diff",
-                    |s: &mut State| s.set_diff_content_mode(DiffContentMode::Diff),
-                )
-                .help("Show the unified diff for this file"),
-            )
-            .child(
-                segment_icon_button(
-                    k,
-                    &icons::FILE,
-                    "Whole file",
-                    false,
-                    view.content_mode == DiffContentMode::File,
-                    "diff-content-file",
-                    |s: &mut State| s.set_diff_content_mode(DiffContentMode::File),
-                )
-                .help("Show the whole file at the source or base commit"),
-            );
+        control = control
+            .icon_only(true)
+            .icon_size(11.0)
+            .icon_with(0, |ink| icon(&icons::DIFF, 11.0).color(ink))
+            .icon_with(1, |ink| icon(&icons::FILE, 11.0).color(ink));
     }
-    group = group
-        .child(
-            segment_button(
-                k,
-                "Diff",
-                view.content_mode == DiffContentMode::Diff,
-                "diff-content-diff",
-                |s: &mut State| s.set_diff_content_mode(DiffContentMode::Diff),
-            )
-            .help("Show the unified diff for this file"),
-        )
-        .child(
-            segment_button(
-                k,
-                "Whole file",
-                view.content_mode == DiffContentMode::File,
-                "diff-content-file",
-                |s: &mut State| s.set_diff_content_mode(DiffContentMode::File),
-            )
-            .help("Show the whole file at the source or base commit"),
-        );
-    group
+    compact_text_segmented(k, control, &["Diff", "Whole file"])
 }
 
 fn file_side_controls(k: &Kit, view: &DiffView, change: &PrChange) -> El {
-    let mut group = segmented_compact(k);
-    for side in [FileSide::Source, FileSide::Base] {
+    let sides = [FileSide::Source, FileSide::Base];
+    let labels = [FileSide::Source.label(), FileSide::Base.label()];
+    let selected = sides
+        .iter()
+        .position(|side| *side == view.file_side && change.side_available(*side));
+    let mut control = SegmentedControl::new(&labels, selected)
+        .label("Whole file side")
+        .fit()
+        .scrolls(false)
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some(side) = sides.get(index).copied() {
+                s.set_diff_file_side(side);
+            }
+        });
+    for (index, side) in sides.into_iter().enumerate() {
+        let available = change.side_available(side);
         let key = format!("diff-side-{}", side.action_key());
-        if change.side_available(side) {
-            group = group.child(
-                chip_compact(
-                    k,
-                    side.label(),
-                    view.file_side == side,
-                    move |s: &mut State| s.set_diff_file_side(side),
-                )
-                .key(key)
-                .help(format!(
-                    "Show the whole {} side",
-                    side.label().to_ascii_lowercase()
-                )),
-            );
+        let key = if available {
+            key
         } else {
-            group = group.child(
-                row()
-                    .h(24.0)
-                    .px(8.0)
-                    .center()
-                    .radius(10.0)
-                    .border(1.0, k.c.border_muted)
-                    .child(
-                        text(side.label())
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_faint.alpha(0.55)),
-                    )
-                    .key(format!("{key}-unavailable"))
-                    .help(format!(
-                        "This file has no {} side",
-                        side.label().to_ascii_lowercase()
-                    )),
-            );
+            format!("{key}-unavailable")
+        };
+        let help = if available {
+            format!("Show the whole {} side", side.label().to_ascii_lowercase())
+        } else {
+            format!(
+                "This file has no {} side",
+                side.label().to_ascii_lowercase()
+            )
+        };
+        control = control.segment_key(index, key).help(index, help);
+        if !available {
+            control = control.segment_state(index, rune_kit::State::Disabled);
         }
     }
-    group
+    compact_text_segmented(k, control, &labels)
 }
 
 fn file_panel(
@@ -2268,27 +2238,41 @@ fn image_diff_toolbar(k: &Kit, s: &State, natural: Option<[f32; 2]>) -> El {
     } else {
         format!("{level}%")
     };
-    let mut modes = segmented_compact(k).key("diff-image-modes");
-    for (label, key, option) in [
-        ("Side by side", "diff-image-mode-two-up", ViewerMode::TwoUp),
-        ("Split wipe", "diff-image-mode-split", ViewerMode::SplitWipe),
-    ] {
-        modes = modes.child(
-            segment_button(k, label, mode == option, key, move |s: &mut State| {
+    let choices = [
+        (
+            ViewerMode::TwoUp,
+            "Side by side",
+            "diff-image-mode-two-up",
+            "Show before and after side by side",
+        ),
+        (
+            ViewerMode::SplitWipe,
+            "Split wipe",
+            "diff-image-mode-split",
+            "Compare before and after through one draggable divider",
+        ),
+    ];
+    let labels = [choices[0].1, choices[1].1];
+    let selected = choices.iter().position(|(option, ..)| *option == mode);
+    let mut modes = SegmentedControl::new(&labels, selected)
+        .key("diff-image-modes")
+        .label("Image comparison mode")
+        .as_tabs()
+        .fit()
+        .scrolls(false)
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some((option, ..)) = choices.get(index).copied() {
                 s.set_diff_image_mode(option);
-            })
-            .help(if option == ViewerMode::SplitWipe {
-                "Compare before and after through one draggable divider"
-            } else {
-                "Show before and after side by side"
-            }),
-        );
+            }
+        });
+    for (index, (_, _, key, help)) in choices.into_iter().enumerate() {
+        modes = modes.segment_key(index, key).help(index, help);
     }
     row()
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(modes)
+        .child(compact_text_segmented(k, modes, &labels))
         .child(el().grow(1.0))
         .child(
             IconButton::new(&rune_kit::glyphs::MINUS)

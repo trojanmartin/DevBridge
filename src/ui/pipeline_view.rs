@@ -4,7 +4,10 @@
 use std::collections::HashMap;
 
 use rune::{Color, El, Icon, ScrollSpec, Span, TextStyle, col, el, icon, rich, row, text};
-use rune_kit::{Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit, ScrollBar,
+    SegmentedControl,
+};
 
 use super::components::*;
 use crate::icons;
@@ -638,40 +641,45 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
     .h(TOOLBAR_CONTROL_HEIGHT);
     bar = bar.child(row().key("pipeline-filter").child(search));
 
-    let mut segments = segmented_compact(k)
-        .padding(0.0)
-        .h(TOOLBAR_CONTROL_HEIGHT)
-        .key("pipeline-status-filter");
-    for status in [
+    let statuses = [
         PipelineStatusFilter::All,
         PipelineStatusFilter::Failed,
         PipelineStatusFilter::Running,
         PipelineStatusFilter::Succeeded,
-    ] {
-        let count = status_count(scoped, status);
-        let label = format!("{} {count}", status.label());
-        let selected = s.pipeline_status == status && !s.pipeline_problems_only;
-        segments = segments.child(
-            segment_button(
-                k,
-                label,
-                selected,
-                format!("pipeline-status-{}", status.slug()),
-                move |s: &mut State| {
-                    s.set_pipeline_status_filter(status);
-                },
-            )
-            .h(TOOLBAR_CONTROL_HEIGHT)
-            .help(match status {
-                PipelineStatusFilter::All => "Show every run in this scope".to_string(),
-                PipelineStatusFilter::Running => {
-                    "Show running, queued and cancelling runs".to_string()
-                }
-                _ => format!("Show {} runs", status.label().to_ascii_lowercase()),
-            }),
-        );
+    ];
+    let labels: Vec<String> = statuses
+        .iter()
+        .map(|status| format!("{} {}", status.label(), status_count(scoped, *status)))
+        .collect();
+    let selected = if s.pipeline_problems_only {
+        None
+    } else {
+        statuses
+            .iter()
+            .position(|status| *status == s.pipeline_status)
+    };
+    let mut segments = SegmentedControl::new(&labels, selected)
+        .key("pipeline-status-filter")
+        .label("Run status")
+        .as_tabs()
+        .fit()
+        .scrolls(false)
+        .on_pick(move |s: &mut State, index, _| {
+            if let Some(status) = statuses.get(index).copied() {
+                s.set_pipeline_status_filter(status);
+            }
+        });
+    for (index, status) in statuses.into_iter().enumerate() {
+        let help = match status {
+            PipelineStatusFilter::All => "Show every run in this scope".to_string(),
+            PipelineStatusFilter::Running => "Show running, queued and cancelling runs".to_string(),
+            _ => format!("Show {} runs", status.label().to_ascii_lowercase()),
+        };
+        segments = segments
+            .segment_key(index, format!("pipeline-status-{}", status.slug()))
+            .help(index, help);
     }
-    bar = bar.child(segments);
+    bar = bar.child(toolbar_segmented(k, segments, &labels));
 
     let extra = extra_filter_count(s);
     let filter_label = if extra > 0 {
