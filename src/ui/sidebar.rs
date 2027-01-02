@@ -71,6 +71,7 @@ fn header(s: &State, k: &Kit, inset: f32) -> El {
                     tx.focus_when_shown("sidebar-rail-expand", true);
                 })
                 .build(k)
+                .hit_slop(INLINE_HIT_SLOP)
                 .key("sidebar-header-toggle"),
         )
 }
@@ -99,6 +100,7 @@ fn filter_field(s: &State, k: &Kit) -> El {
     field.child(
         rune::text_input(&s.sidebar_filter, k.ty.ui)
             .key("sidebar-repo-filter")
+            .hit_slop_xy(0.0, INLINE_HIT_SLOP)
             .label("Filter repositories")
             .single_line()
             .grow(1.0)
@@ -359,6 +361,7 @@ fn repositories_empty(s: &State, k: &Kit) -> El {
 /// pressing a row still opens it.
 fn drag_grip(k: &Kit, key: String, help: &str) -> El {
     el().size(INLINE_TARGET, INLINE_TARGET)
+        .hit_slop(INLINE_HIT_SLOP)
         .center()
         .radius(k.radius.sm)
         .key(key)
@@ -688,6 +691,7 @@ fn repo_row_el(k: &Kit, data: &RepoRow, grip: El) -> El {
                             .color(k.c.text_muted),
                     ),
             )
+            .hit_slop_xy(0.0, hit_slop_to_min(18.0))
             .key(format!("sidebar-repo-prs-{}", data.id))
             .label(format!(
                 "Open {count} pull request{} for {}",
@@ -930,7 +934,8 @@ fn footer(s: &State, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .help("Settings")
                         .on_press(|s: &mut State| s.open_settings())
-                        .build(k),
+                        .build(k)
+                        .hit_slop(INLINE_HIT_SLOP),
                 )
                 .child(
                     IconButton::new(theme_icon)
@@ -938,7 +943,8 @@ fn footer(s: &State, k: &Kit) -> El {
                         .control_size(ControlSize::Small)
                         .help(format!("Theme: {}", s.theme.label()))
                         .on_press(|s: &mut State, tx: &mut Tx| s.cycle_theme(tx))
-                        .build(k),
+                        .build(k)
+                        .hit_slop(INLINE_HIT_SLOP),
                 )
                 .child(
                     IconButton::new(&icons::KEYBOARD)
@@ -947,6 +953,7 @@ fn footer(s: &State, k: &Kit) -> El {
                         .help("Keyboard shortcuts (?)")
                         .on_press(|s: &mut State| s.shortcuts_open = true)
                         .build(k)
+                        .hit_slop(INLINE_HIT_SLOP)
                         .key("sidebar-shortcuts"),
                 )
                 .child(el().grow(1.0)),
@@ -1038,6 +1045,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
                 tx.focus_when_shown("sidebar-header-toggle", true);
             })
             .build(k)
+            .hit_slop(INLINE_HIT_SLOP)
             .key("sidebar-rail-expand"),
     );
 
@@ -1116,6 +1124,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
                     .help("Settings")
                     .on_press(|s: &mut State| s.open_settings())
                     .build(k)
+                    .hit_slop(INLINE_HIT_SLOP)
                     .key("sidebar-rail-settings"),
             )
             .child(
@@ -1125,6 +1134,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
                     .help(format!("Theme: {}", s.theme.label()))
                     .on_press(|s: &mut State, tx: &mut Tx| s.cycle_theme(tx))
                     .build(k)
+                    .hit_slop(INLINE_HIT_SLOP)
                     .key("sidebar-rail-theme"),
             )
             .child(
@@ -1134,6 +1144,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
                     .help("Keyboard shortcuts (?)")
                     .on_press(|s: &mut State| s.shortcuts_open = true)
                     .build(k)
+                    .hit_slop(INLINE_HIT_SLOP)
                     .key("sidebar-rail-shortcuts"),
             )
             .child(
@@ -1150,6 +1161,7 @@ pub(crate) fn rail(s: &State, k: &Kit) -> El {
                         }
                     })
                     .build(k)
+                    .hit_slop(INLINE_HIT_SLOP)
                     .key("sidebar-rail-workspace"),
             ),
     )
@@ -1224,6 +1236,7 @@ pub(crate) fn workspace_popover(s: &State, k: &Kit) -> El {
                         .help("Add an organization")
                         .on_press(|s: &mut State| s.open_org_form())
                         .build(k)
+                        .hit_slop(INLINE_HIT_SLOP)
                         .key("workspace-add-org"),
                 )
                 .child(
@@ -1233,6 +1246,7 @@ pub(crate) fn workspace_popover(s: &State, k: &Kit) -> El {
                         .help("Close Workspace")
                         .on_press(|s: &mut State| s.close_workspace_menu())
                         .build(k)
+                        .hit_slop(INLINE_HIT_SLOP)
                         .key("workspace-menu-close"),
                 ),
         )
@@ -1422,6 +1436,7 @@ fn workspace_tree(s: &State, k: &Kit) -> El {
             let row_project = project.to_owned();
             let sync_box = activatable(
                 k.interactive(el().size(INLINE_TARGET, INLINE_TARGET).center())
+                    .hit_slop(INLINE_HIT_SLOP)
                     .child(checkbox(k, synced))
                     .key(format!("workspace-project-sync-{}", project.id))
                     .role("checkbox")
@@ -1827,6 +1842,7 @@ fn action_icon_tx<S: 'static>(
             .radius(k.radius.sm)
             .child(icon(glyph, glyph_size).color(color)),
     )
+    .hit_slop(hit_slop_to_min(size))
     .help(help.to_string())
     .label(help.to_string())
     .focusable(true)

@@ -217,6 +217,7 @@ pub fn panel(_s: &State, k: &Kit, digest: &attention::AttentionDigest) -> El {
                             tx.focus("attention-button", false);
                         })
                         .build(k)
+                        .hit_slop(INLINE_HIT_SLOP)
                         .key("attention-close"),
                 ),
         )

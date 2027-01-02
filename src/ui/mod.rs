@@ -1196,6 +1196,7 @@ fn topbar(
             .help(refresh_help)
             .on_press(|s: &mut State| s.refresh_current())
             .build(k)
+            .hit_slop(INLINE_HIT_SLOP)
             .key("topbar-refresh"),
     );
 
@@ -1210,6 +1211,7 @@ fn topbar(
                 .help("Back")
                 .on_press(|s: &mut State| s.go_back())
                 .build(k)
+                .hit_slop(INLINE_HIT_SLOP)
                 .key("nav-back"),
         )
         .child(
@@ -1220,6 +1222,7 @@ fn topbar(
                 .help("Forward")
                 .on_press(|s: &mut State| s.go_forward())
                 .build(k)
+                .hit_slop(INLINE_HIT_SLOP)
                 .key("nav-forward"),
         );
 
@@ -1295,6 +1298,7 @@ fn topbar(
                     }
                 })
                 .build(k)
+                .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                 .key("repo-new-pr"),
         );
     }
@@ -1307,6 +1311,7 @@ fn topbar(
                 .help("Repository actions: pin and Azure DevOps")
                 .on_press(|s: &mut State| s.toggle_repo_actions_menu())
                 .build(k)
+                .hit_slop(INLINE_HIT_SLOP)
                 .key("repo-actions-menu-toggle"),
         );
     }
@@ -1455,6 +1460,7 @@ pub(crate) fn page_search_field(
     let has_query = !s.page_search().text.is_empty();
     let field = rune::text_input(s.page_search(), k.ty.ui)
         .key("search")
+        .hit_slop_xy(0.0, INLINE_HIT_SLOP)
         .label("Filter this page")
         .single_line()
         .grow(1.0)

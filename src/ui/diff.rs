@@ -160,6 +160,7 @@ fn diff_columns_handle(k: &Kit, columns: DiffColumnsLayout) -> El {
         .fill(rune::Color::TRANSPARENT)
         .pin_frac(Some(left_frac), Some(0.0), None, Some(0.0))
         .w(DIFF_COLUMNS_HANDLE_SIZE)
+        .hit_slop_xy(hit_slop_to_min(DIFF_COLUMNS_HANDLE_SIZE), 0.0)
         .focusable(true)
         .focus_ring(2.0, -2.0, k.c.border_focus)
         .on_drag(move |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
@@ -554,6 +555,7 @@ pub fn page(s: &State, k: &Kit, compact: bool, layers: &mut Vec<El>) -> El {
         .divider_color(k.c.border_base)
         .active_color(k.c.border_focus)
         .handle_size(DIFF_FILES_SPLITTER_WIDTH)
+        .handle_hit_slop(hit_slop_to_min(DIFF_FILES_SPLITTER_WIDTH))
         .tab_stop(true)
         .step(DIFF_COLUMNS_SPLIT_STEP, DIFF_COLUMNS_SPLIT_COARSE_STEP)
         .on_change(move |s: &mut State, ratio: f32| {
@@ -4438,6 +4440,7 @@ fn whole_file_split_panes(
         .divider_color(k.c.border_muted)
         .active_color(k.c.border_focus)
         .handle_size(DIFF_COLUMNS_HANDLE_SIZE)
+        .handle_hit_slop(hit_slop_to_min(DIFF_COLUMNS_HANDLE_SIZE))
         .tab_stop(true)
         .step(DIFF_COLUMNS_SPLIT_STEP, DIFF_COLUMNS_SPLIT_COARSE_STEP)
         .on_change(|s: &mut State, ratio: f32| {
@@ -6479,6 +6482,7 @@ fn split_panes(
         .divider_color(k.c.border_muted)
         .active_color(k.c.border_focus)
         .handle_size(DIFF_COLUMNS_HANDLE_SIZE)
+        .handle_hit_slop(hit_slop_to_min(DIFF_COLUMNS_HANDLE_SIZE))
         .tab_stop(true)
         .step(DIFF_COLUMNS_SPLIT_STEP, DIFF_COLUMNS_SPLIT_COARSE_STEP)
         .on_change(|s: &mut State, ratio: f32| {

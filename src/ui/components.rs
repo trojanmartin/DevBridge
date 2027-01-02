@@ -18,6 +18,18 @@ use crate::state::{MentionState, MentionSurface, State};
 /// The hit target for an inline icon or text action inside a row or card header.
 pub const INLINE_TARGET: f32 = 20.0;
 
+/// The WCAG 2.5.8 minimum pointer hit target in points.
+pub const MIN_HIT_TARGET: f32 = 24.0;
+
+/// Per-side hit slop that lifts a 20-point inline control or Small `IconButton` to
+/// [`MIN_HIT_TARGET`] without changing its layout, paint or accessibility bounds.
+pub const INLINE_HIT_SLOP: f32 = (MIN_HIT_TARGET - INLINE_TARGET) * 0.5;
+
+/// Per-side hit slop that lifts a control of `size` points to [`MIN_HIT_TARGET`].
+pub fn hit_slop_to_min(size: f32) -> f32 {
+    ((MIN_HIT_TARGET - size) * 0.5).max(0.0)
+}
+
 /// Open a link outside DevBridge. Azure DevOps links carry the browser override so the macOS
 /// link router cannot hand them straight back to the app; other links pass through unchanged.
 pub fn open_external(tx: &mut Tx, url: &str) {
@@ -458,6 +470,7 @@ pub fn branch_protected_badge(
     let press_repo = repo_key.clone();
     let key_repo = repo_key;
     k.interactive(badge_el)
+        .hit_slop_xy(0.0, INLINE_HIT_SLOP)
         .key(anchor_key)
         .role("button")
         .label(format!("Branch policies for {branch_name}"))
@@ -534,6 +547,7 @@ pub fn icon_action<S: 'static>(
             .radius(k.radius.sm)
             .child(icon_el(i, size, color)),
     )
+    .hit_slop(INLINE_HIT_SLOP)
     .role("button")
     .label(help.to_string())
     .help(help)
@@ -646,6 +660,7 @@ pub fn text_action_tx<S: 'static>(
             .radius(k.radius.sm)
             .child(text(label).font(k.ty.small_medium).color(color)),
     )
+    .hit_slop_xy(0.0, INLINE_HIT_SLOP)
     .role("button")
     .label(label.to_string())
     .focusable(true)
@@ -987,6 +1002,14 @@ pub fn segment_icon_button<S: 'static>(
     let pointer = Rc::clone(&press);
     let key_press = Rc::clone(&press);
     k.interactive(base.key(key))
+        .hit_slop_xy(
+            if show_label {
+                0.0
+            } else {
+                hit_slop_to_min(23.0)
+            },
+            0.0,
+        )
         .role("tab")
         .label(label.clone())
         .help(label)
@@ -1335,7 +1358,8 @@ pub fn error_actions<S: 'static>(
             .press_on_return(true)
             .on_press(retry)
             .build(k)
-            .key(format!("{prefix}-retry")),
+            .key(format!("{prefix}-retry"))
+            .hit_slop_xy(0.0, INLINE_HIT_SLOP),
     );
     if let Some(details) = details.map(|text| text.trim().to_string())
         && !details.is_empty()
@@ -1351,7 +1375,8 @@ pub fn error_actions<S: 'static>(
                     s.copy_text(None, &details, Some("Error details copied".into()), tx);
                 })
                 .build(k)
-                .key(format!("{prefix}-copy-details")),
+                .key(format!("{prefix}-copy-details"))
+                .hit_slop_xy(0.0, INLINE_HIT_SLOP),
         );
     }
     actions
@@ -2212,9 +2237,13 @@ pub fn mention_results(k: &Kit, mention: &MentionState, surface: MentionSurface)
         if selected {
             result = result.border(1.0, k.c.border_active);
         }
-        list = list.child(k.interactive(result).on_press(move |s: &mut State| {
-            s.insert_mention(surface, index);
-        }));
+        list = list.child(
+            k.interactive(result)
+                .hit_slop_xy(0.0, hit_slop_to_min(22.0))
+                .on_press(move |s: &mut State| {
+                    s.insert_mention(surface, index);
+                }),
+        );
     }
     list
 }

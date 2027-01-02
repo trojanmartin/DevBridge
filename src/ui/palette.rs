@@ -1302,7 +1302,8 @@ fn empty_state(k: &Kit, query: &str, filter: PaletteFilter) -> El {
                 tx.focus("palette-input", false);
             })
             .build(k)
-            .key("palette-show-all");
+            .key("palette-show-all")
+            .hit_slop_xy(0.0, INLINE_HIT_SLOP);
         return el()
             .key("palette-results")
             .w_full()

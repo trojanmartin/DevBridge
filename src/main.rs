@@ -34775,6 +34775,170 @@ mod tests {
     }
 
     #[test]
+    fn repository_file_editor_enables_code_features_and_keeps_markdown_prose_literal() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::repo_file_edit, size);
+
+            // Code files auto-close delimiter pairs, overtype closers, and delete empty pairs.
+            runtime.update(|state, _| {
+                let edit = &mut state.repo_file_edit.as_mut().unwrap().text;
+                edit.replace_text("services.");
+                edit.set_caret(edit.text.len());
+            });
+            runtime.frame(0.0);
+            type_text(&mut runtime, "(");
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "services.()",
+                "typing an opener pairs the delimiter in code at {size:?}"
+            );
+            type_text(&mut runtime, ")");
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "services.()",
+                "typing the closer overtypes the auto-closed delimiter at {size:?}"
+            );
+            runtime.update(|state, _| {
+                let edit = &mut state.repo_file_edit.as_mut().unwrap().text;
+                edit.replace_text("services.()");
+                edit.set_caret(10);
+            });
+            runtime.frame(0.0);
+            press(&mut runtime, plain_key(rune::Key::Backspace));
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "services.",
+                "Backspace between an empty pair removes both delimiters at {size:?}"
+            );
+
+            // Code files auto-indent after an opening delimiter and split a brace pair.
+            runtime.update(|state, _| {
+                let edit = &mut state.repo_file_edit.as_mut().unwrap().text;
+                edit.replace_text("if (ready) {");
+                edit.set_caret(edit.text.len());
+            });
+            runtime.frame(0.0);
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "if (ready) {\n    ",
+                "Enter indents a block in code at {size:?}"
+            );
+            runtime.update(|state, _| {
+                let edit = &mut state.repo_file_edit.as_mut().unwrap().text;
+                edit.replace_text("{}");
+                edit.set_caret(1);
+            });
+            runtime.frame(0.0);
+            press(&mut runtime, plain_key(rune::Key::Enter));
+            assert_eq!(
+                runtime.state.repo_file_edit.as_ref().unwrap().text.text,
+                "{\n    \n}",
+                "Enter splits a brace pair onto indented lines at {size:?}"
+            );
+
+            // Matching-bracket highlight paints the caret's pair; moving away clears it.
+            runtime.update(|state, _| {
+                let edit = &mut state.repo_file_edit.as_mut().unwrap().text;
+                edit.replace_text("fn f() {}");
+                edit.set_caret(5);
+            });
+            runtime.frame(0.0);
+            let bracket_highlights = |runtime: &mut Runtime<State>| {
+                let snapshot = runtime.frame_snapshot(0.0).snapshot;
+                snapshot
+                    .commands
+                    .iter()
+                    .filter(|command| {
+                        matches!(
+                            command,
+                            rune::PaintCommand::Fill {
+                                role: "highlight",
+                                ..
+                            }
+                        )
+                    })
+                    .count()
+            };
+            assert_eq!(
+                bracket_highlights(&mut runtime),
+                2,
+                "the caret beside '(' highlights the matching bracket pair at {size:?}"
+            );
+            runtime.update(|state, _| {
+                state.repo_file_edit.as_mut().unwrap().text.set_caret(0);
+            });
+            runtime.frame(0.0);
+            assert_eq!(
+                bracket_highlights(&mut runtime),
+                0,
+                "moving the caret off brackets clears the bracket highlight at {size:?}"
+            );
+
+            // Gutter clicks select the full logical line, moving the active-line band and keeping
+            // keyboard focus in the editor.
+            runtime.update(|state, _| {
+                let edit = &mut state.repo_file_edit.as_mut().unwrap().text;
+                edit.replace_text("alpha\nbeta\ngamma");
+                edit.set_caret(0);
+            });
+            runtime.frame(0.0);
+            let gutter = keyed_rect(&runtime, "gutter");
+            let active = keyed_rect(&runtime, "active-line");
+            let line_h = active[3];
+            click_at(
+                &mut runtime,
+                (gutter[0] + gutter[2] * 0.5, active[1] + line_h * 1.5),
+            );
+            let edit = runtime.state.repo_file_edit.as_ref().unwrap();
+            assert_eq!(
+                edit.text.selected(),
+                "beta\n",
+                "clicking the gutter selects the full line at {size:?}"
+            );
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("input"),
+                "gutter line selection keeps editor focus at {size:?}"
+            );
+            let moved = keyed_rect(&runtime, "active-line");
+            assert!(
+                (moved[1] - (active[1] + line_h)).abs() < 0.5,
+                "gutter line selection moves the active-line highlight at {size:?}: \
+                 {moved:?} vs {active:?}"
+            );
+
+            // Markdown editing keeps prose literal: no auto-close and no block indentation.
+            let mut readme = render_sized(fixtures::repo_file_edit_readme, size);
+            readme.update(|state, _| {
+                let edit = &mut state.repo_file_edit.as_mut().unwrap().text;
+                edit.replace_text("Note:");
+                edit.set_caret(edit.text.len());
+            });
+            readme.frame(0.0);
+            press(&mut readme, plain_key(rune::Key::Enter));
+            assert_eq!(
+                readme.state.repo_file_edit.as_ref().unwrap().text.text,
+                "Note:\n",
+                "Enter in Markdown does not indent prose at {size:?}"
+            );
+            readme.update(|state, _| {
+                let edit = &mut state.repo_file_edit.as_mut().unwrap().text;
+                edit.replace_text("");
+                edit.set_caret(0);
+            });
+            readme.frame(0.0);
+            type_text(&mut readme, "(");
+            type_text(&mut readme, "\"");
+            assert_eq!(
+                readme.state.repo_file_edit.as_ref().unwrap().text.text,
+                "(\"",
+                "Markdown does not auto-close delimiters at {size:?}"
+            );
+        }
+    }
+
+    #[test]
     fn repository_file_editor_readme_source_has_line_numbers_and_markdown_highlighting() {
         for (theme, dark) in [
             (state::ThemeChoice::Dark, true),
@@ -52107,6 +52271,139 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                         "{name} {size:?} still renders obsolete key {key}"
                     );
                 }
+            }
+        }
+    }
+    /// Press one window point, with a frame between pointer phases so hit testing settles like a
+    /// real click.
+    fn click_point(runtime: &mut Runtime<State>, x: f32, y: f32) {
+        runtime.pointer_move(x, y);
+        runtime.frame(0.0);
+        runtime.pointer_down(x, y);
+        runtime.frame(0.0);
+        runtime.pointer_up(x, y);
+        runtime.frame(0.0);
+    }
+    #[test]
+    fn small_controls_accept_near_edge_presses_without_triggering_neighbors() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            // A Small topbar icon button stays 20pt visually and accepts a press 1.5pt outside its
+            // left edge without activating the adjacent Forward button.
+            let mut runtime = render_sized(fixtures::dashboard, size);
+            click(&mut runtime, "nav-Pull requests");
+            click(&mut runtime, "nav-Pipelines");
+            assert_eq!(runtime.state.screen, Screen::Pipelines);
+            let back = keyed_rect(&runtime, "nav-back");
+            let forward = keyed_rect(&runtime, "nav-forward");
+            assert_eq!((back[2], back[3]), (20.0, 20.0), "Back size at {size:?}");
+            assert_eq!(
+                (forward[2], forward[3]),
+                (20.0, 20.0),
+                "Forward size at {size:?}"
+            );
+            assert!(
+                back[0] + back[2] <= forward[0],
+                "history buttons keep their visual gap at {size:?}"
+            );
+            click_point(&mut runtime, back[0] - 1.5, back[1] + back[3] / 2.0);
+            assert_eq!(
+                runtime.state.screen,
+                Screen::PullRequests,
+                "near-edge Back press at {size:?}"
+            );
+            assert!(
+                runtime.state.can_go_forward(),
+                "Back press did not trigger Forward at {size:?}"
+            );
+
+            // Adjacent Small rail icon buttons: a press 1.5pt above Theme's visible box cycles
+            // the theme, not the Settings button above it.
+            let mut rail = render_sized(fixtures::sidebar_collapsed, size);
+            let before_theme = rail.state.theme;
+            let theme = keyed_rect(&rail, "sidebar-rail-theme");
+            let settings = keyed_rect(&rail, "sidebar-rail-settings");
+            assert_eq!((theme[2], theme[3]), (20.0, 20.0), "Theme size at {size:?}");
+            assert_eq!(
+                (settings[2], settings[3]),
+                (20.0, 20.0),
+                "Settings size at {size:?}"
+            );
+            assert!(
+                settings[1] + settings[3] <= theme[1],
+                "rail icons keep their visual gap at {size:?}"
+            );
+            click_point(&mut rail, theme[0] + theme[2] / 2.0, theme[1] - 1.5);
+            assert_ne!(
+                rail.state.theme, before_theme,
+                "near-edge Theme press at {size:?}"
+            );
+            assert!(
+                !rail.state.settings_open,
+                "near-edge Theme press must not open Settings at {size:?}"
+            );
+
+            // Shared inline icon actions carry their own hit slop inside a larger disclosure row.
+            // A press 1.5pt above Create Jira opens the form instead of collapsing the row.
+            let mut detail = render_sized(fixtures::pr_detail, size);
+            let was_open = detail.state.jira_detail_open;
+            // At the minimum window size the Jira card starts below the first viewport; scroll the
+            // page until its header is on screen before pressing it.
+            for _ in 0..4 {
+                let rect = keyed_rect(&detail, "jira-create-open");
+                if rect[1] >= 0.0 && rect[1] + rect[3] <= size.1 {
+                    break;
+                }
+                detail.pointer_move(600.0, 400.0);
+                detail.wheel(600.0, 400.0, -500.0);
+                for _ in 0..30 {
+                    detail.frame(1.0 / 60.0);
+                }
+            }
+            let create = keyed_rect(&detail, "jira-create-open");
+            assert_eq!(
+                (create[2], create[3]),
+                (20.0, 20.0),
+                "icon_action size at {size:?}"
+            );
+            assert!(
+                create[1] >= 0.0 && create[1] + create[3] <= size.1,
+                "Create Jira button is on screen at {size:?}: {create:?}"
+            );
+            click_point(&mut detail, create[0] + create[2] / 2.0, create[1] - 1.5);
+            assert!(
+                detail.state.jira_create.is_some(),
+                "near-edge inline icon action at {size:?}"
+            );
+            assert_eq!(
+                detail.state.jira_detail_open, was_open,
+                "inline icon action press must not toggle the enclosing disclosure at {size:?}"
+            );
+        }
+    }
+    #[test]
+    fn touched_shell_and_overlay_scenes_have_no_small_target_findings() {
+        for scene in [
+            fixtures::dashboard as fn(&mut State),
+            fixtures::sidebar_collapsed,
+            fixtures::palette,
+            fixtures::palette_filter_empty,
+            fixtures::attention,
+            fixtures::org_form,
+            fixtures::update_prompt,
+            fixtures::whats_new,
+            fixtures::shortcuts,
+            fixtures::pr_create,
+            fixtures::error,
+        ] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let runtime = render_sized(scene, size);
+                let issues: Vec<_> = runtime
+                    .a11y_audit()
+                    .into_iter()
+                    .filter(|issue| issue.rule == rune::A11yAuditRule::SmallTarget)
+                    .map(|issue| format!("{issue:?}"))
+                    .collect();
+                assert!(issues.is_empty(), "small targets at {size:?}: {issues:#?}");
             }
         }
     }

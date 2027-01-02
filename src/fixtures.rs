@@ -2592,6 +2592,7 @@ pub fn repo_file_edit(s: &mut State) {
             "services.AddControllers();\nservices.AddSwaggerGen();",
             1,
         ));
+        edit.text.set_caret(0);
     }
 }
 
@@ -2607,6 +2608,7 @@ pub fn repo_file_edit_readme(s: &mut State) {
             "The catalog service owns products, pricing and availability for every storefront.",
             "The catalog service owns products, pricing and availability for every storefront, including seasonal pricing.",
         ));
+        edit.text.set_caret(0);
     }
 }
 
@@ -2633,6 +2635,7 @@ pub fn repo_file_commit_unprotected(s: &mut State) {
             "services.AddControllers();\nservices.AddSwaggerGen();",
             1,
         ));
+        edit.text.set_caret(0);
     }
     s.open_repo_file_commit_form();
     s.set_repo_file_commit_mode("direct");

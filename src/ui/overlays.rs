@@ -2467,6 +2467,7 @@ fn pr_preset_rename_popover(s: &State, k: &Kit) -> El {
                         tx.focus(format!("pr-saved-view-more-{index}"), false);
                     })
                     .build(k)
+                    .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                     .key("pr-preset-rename-cancel"),
             )
             .child(
@@ -2481,6 +2482,7 @@ fn pr_preset_rename_popover(s: &State, k: &Kit) -> El {
                         }
                     })
                     .build(k)
+                    .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                     .key("pr-preset-rename-save"),
             ),
     );
@@ -2880,6 +2882,7 @@ fn branch_policy_popover(s: &State, k: &Kit) -> El {
                             s.close_branch_policy_popover();
                         })
                         .build(k)
+                        .hit_slop(INLINE_HIT_SLOP)
                         .key("branch-policy-popover-close"),
                 ),
         );
@@ -2961,6 +2964,7 @@ fn branch_policy_popover(s: &State, k: &Kit) -> El {
                 open_external(tx, &open_url);
             })
             .build(k)
+            .hit_slop_xy(0.0, INLINE_HIT_SLOP)
             .key("branch-policy-open"),
     );
     popover::anchored(
@@ -3509,6 +3513,7 @@ fn sidebar_row_menu(s: &State, k: &Kit, menu: &SidebarMenu) -> El {
                             .help("Close")
                             .on_press(|s: &mut State| s.close_sidebar_menu())
                             .build(k)
+                            .hit_slop(INLINE_HIT_SLOP)
                             .key("sidebar-menu-close"),
                     ),
             )
@@ -4432,6 +4437,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 .help("Swap source and target branches")
                 .on_press(|s: &mut State| s.swap_pr_create_branches())
                 .build(k)
+                .hit_slop(INLINE_HIT_SLOP)
                 .key("pr-create-swap")
                 .mt(22.0),
         )
@@ -4861,6 +4867,7 @@ fn repo_file_commit_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> E
                         s.reload_repo_file_after_commit_error();
                     })
                     .build(k)
+                    .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                     .key("repo-commit-reload"),
             )
         } else {
@@ -5156,6 +5163,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                         .disabled(busy)
                         .on_press(|s: &mut State| s.confirm_remove_pr_reviewer())
                         .build(k)
+                        .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                         .key("pr-reviewer-remove-yes"),
                 )
                 .child(
@@ -5165,6 +5173,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                         .disabled(busy)
                         .on_press(|s: &mut State| s.cancel_remove_pr_reviewer())
                         .build(k)
+                        .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                         .key("pr-reviewer-remove-cancel"),
                 ),
         );
@@ -5271,6 +5280,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                             move |s: &mut State| s.request_remove_pr_reviewer(&reviewer)
                         })
                         .build(k)
+                        .hit_slop(INLINE_HIT_SLOP)
                         .key(format!("pr-reviewer-remove-{}", key_part))
                 }),
         );
@@ -5316,6 +5326,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                         .disabled(busy)
                         .on_press(|s: &mut State| s.search_reviewer_identities())
                         .build(k)
+                        .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                         .key("pr-reviewer-search-button"),
                     ),
             ),
@@ -5399,6 +5410,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
                                 move |s: &mut State| s.add_pr_reviewer(&identity)
                             })
                             .build(k)
+                            .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                             .key(format!("pr-reviewer-add-{}", identity.id))
                     }),
             );
@@ -5718,6 +5730,7 @@ fn jira_followup_section(
                                                 .color(k.c.text_accent),
                                             ),
                                     )
+                                    .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                                     .role("button")
                                     .focusable(true)
                                     .press_on_return()
@@ -6403,6 +6416,7 @@ fn update_modal(s: &State, k: &Kit) -> El {
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut State| s.skip_update())
                     .build(k)
+                    .hit_slop_xy(0.0, INLINE_HIT_SLOP)
                     .key("update-skip"),
             );
         }
@@ -6411,7 +6425,8 @@ fn update_modal(s: &State, k: &Kit) -> El {
                 .variant(ButtonVariant::GhostFaint)
                 .control_size(ControlSize::Small)
                 .on_press(move |_: &mut State, tx: &mut rune::Tx| open_external(tx, &url))
-                .build(k),
+                .build(k)
+                .hit_slop_xy(0.0, INLINE_HIT_SLOP),
         );
         content = content.child(actions).child(footer);
     } else {

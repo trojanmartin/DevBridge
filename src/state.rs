@@ -2847,6 +2847,14 @@ impl RepoFileEditor {
     pub fn dirty(&self) -> bool {
         self.text.text != self.original
     }
+
+    /// Starts editing at the top of the file instead of the end, so opening a long file shows
+    /// its first lines rather than scrolling straight to the bottom.
+    fn text(original: String) -> TextEdit {
+        let mut text = TextEdit::new(original);
+        text.set_caret(0);
+        text
+    }
 }
 
 /// Which branch the Commit changes sheet writes when the user confirms.
@@ -24672,7 +24680,7 @@ impl State {
             branch,
             base_commit,
             original: original.clone(),
-            text: TextEdit::new(original),
+            text: RepoFileEditor::text(original),
             from_readme: false,
         });
         true
@@ -24711,7 +24719,7 @@ impl State {
             branch,
             base_commit,
             original: readme.content.clone(),
-            text: TextEdit::new(readme.content),
+            text: RepoFileEditor::text(readme.content),
             from_readme: true,
         });
         true
@@ -52886,6 +52894,7 @@ stages:
         assert_eq!(edit.path, "/src/Catalog.Api/Startup.cs");
         assert_eq!(edit.branch, "main");
         assert_eq!(edit.base_commit, format!("{:040x}", 0x1000_u64));
+        assert_eq!((edit.text.anchor, edit.text.focus), (0, 0));
         assert!(!edit.dirty());
         assert!(state.request_repo_file_edit_cancel());
         assert!(state.repo_file_edit.is_none());

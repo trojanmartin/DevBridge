@@ -281,6 +281,7 @@ fn repo_files_browse(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_he
             .divider_color(k.c.border_muted)
             .active_color(k.c.border_focus)
             .handle_size(REPO_SPLITTER_WIDTH)
+            .handle_hit_slop(hit_slop_to_min(REPO_SPLITTER_WIDTH))
             .tab_stop(true)
             .step(0.02, 0.1)
             .on_change(move |s: &mut State, ratio: f32| {
@@ -1955,11 +1956,25 @@ fn repo_file_editor_preview(k: &Kit, edit: &crate::state::RepoFileEditor) -> El 
                 .build(k)
                 .key("repo-file-edit-save"),
         );
+    let language = lang_for_path(&edit.path);
+    // Code files get paired delimiters and block indentation; Markdown and plain text stay
+    // literal so typing prose never auto-closes quotes or indents after a colon.
+    let is_code = language.is_some_and(|lang| !is_prose_language(lang));
     let input = CodeEditor::new(&edit.text)
-        .language_opt(lang_for_path(&edit.path).map(str::to_string))
+        .language_opt(language.map(str::to_string))
         .label("File content")
         .description("Edit the file contents. Save changes or press the save shortcut to commit.")
         .gutter_width(REPO_PREVIEW_GUTTER)
+        .line_numbers(true)
+        .gutter_line_selection(true)
+        .highlight_active_line(true)
+        .highlight_matching_brackets(true)
+        .line_home_end(true)
+        .reveal_caret_on_focus(true)
+        .indent(rune_kit::IndentStyle::Spaces(4))
+        .indent_with_tab(true)
+        .auto_indent(is_code)
+        .auto_close_pairs(is_code)
         .wrap(true)
         .wrap_anywhere(true)
         .padding(4.0, 6.0)
@@ -2451,6 +2466,15 @@ fn code_preview(
     )
 }
 
+/// Languages whose files are prose rather than structure-bearing source, so paired delimiters and
+/// block indentation are left off.
+fn is_prose_language(lang: &str) -> bool {
+    matches!(
+        lang.to_ascii_lowercase().as_str(),
+        "markdown" | "md" | "plaintext" | "plain" | "text" | "txt"
+    )
+}
+
 /// The source gutter width shared by every repository preview, matching the per-line renderer the
 /// diff still uses.
 const REPO_PREVIEW_GUTTER: f32 = 42.0;
@@ -2556,6 +2580,7 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
             .divider_color(k.c.border_muted)
             .active_color(k.c.border_focus)
             .handle_size(REPO_SPLITTER_WIDTH)
+            .handle_hit_slop(hit_slop_to_min(REPO_SPLITTER_WIDTH))
             .tab_stop(true)
             .step(0.02, 0.1)
             .on_change(|s: &mut State, ratio: f32| {
@@ -2583,6 +2608,7 @@ fn repo_history(s: &State, k: &Kit, repo: &Repo, compact: bool, viewport_height:
             .divider_color(k.c.border_muted)
             .active_color(k.c.border_focus)
             .handle_size(REPO_SPLITTER_WIDTH)
+            .handle_hit_slop(hit_slop_to_min(REPO_SPLITTER_WIDTH))
             .tab_stop(true)
             .step(0.02, 0.1)
             .on_change(move |s: &mut State, ratio: f32| {
@@ -4772,6 +4798,7 @@ fn repo_pr_split(s: &State, k: &Kit, workspace_key: &'static str, list: El, deta
         .divider_color(k.c.border_muted)
         .active_color(k.c.border_focus)
         .handle_size(REPO_PR_SPLITTER_WIDTH)
+        .handle_hit_slop(hit_slop_to_min(REPO_PR_SPLITTER_WIDTH))
         .tab_stop(true)
         .step(0.02, 0.1)
         .on_change(move |s: &mut State, ratio: f32| {
