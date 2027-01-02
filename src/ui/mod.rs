@@ -292,24 +292,13 @@ pub fn view(s: &State, cx: &mut Cx<State>) -> El {
         if !pr_nav_blocked(s) && ev.key == rune::Key::Escape && find::close_open(s, tx) {
             return true;
         }
-        // Pipelines popovers are modal to the keyboard, but Escape closes the closest one even
-        // while a focused menu item or the search field owns the key.
-        if s.screen == Screen::Pipelines && ev.key == rune::Key::Escape {
-            if s.pipeline_filters_open {
-                s.close_pipeline_filters();
-                tx.focus("pipeline-filters-toggle", false);
-                return true;
-            }
-            if s.pipeline_tree_menu {
-                s.close_pipeline_tree_menu();
-                tx.focus("pipeline-tree-menu", false);
-                return true;
-            }
-            if let Some(run) = s.pipeline_run_menu.as_ref().map(|run| run.id) {
-                s.close_pipeline_run_menu();
-                tx.focus(format!("pipeline-run-more-{run}"), false);
-                return true;
-            }
+        // The Pipelines tree menu is an inline panel rather than a modal native menu, so Escape
+        // closes it here. The native filter, run and detail menus own their own Escape and focus
+        // return through the modal stack.
+        if s.screen == Screen::Pipelines && ev.key == rune::Key::Escape && s.pipeline_tree_menu {
+            s.close_pipeline_tree_menu();
+            tx.focus("pipeline-tree-menu", false);
+            return true;
         }
         // The saved-views popover is inline, not a modal overlay. Escape closes it even while its
         // name field owns focus; the list shortcuts stay available otherwise.
@@ -1303,7 +1292,9 @@ fn topbar(
         );
     }
     if repo.is_some() {
-        repository_actions = repository_actions.child(
+        repository_actions = repository_actions.child(overlays::repo_actions_trigger(
+            k,
+            s.repo_actions_menu,
             IconButton::new(&icons::MORE)
                 .variant(IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
@@ -1313,7 +1304,7 @@ fn topbar(
                 .build(k)
                 .hit_slop(INLINE_HIT_SLOP)
                 .key("repo-actions-menu-toggle"),
-        );
+        ));
     }
 
     row()
@@ -1946,14 +1937,6 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     }
 
-    if s.repo_actions_menu {
-        if ev.key == rune::Key::Escape {
-            s.close_repo_actions_menu();
-            tx.focus("repo-actions-menu-toggle", false);
-        }
-        return true;
-    }
-
     // The Files search-scope menu is a small modal popover: it owns Escape and swallows other
     // keys until it closes, like the repository overflow.
     if s.repo_search_scope_open {
@@ -2047,33 +2030,10 @@ pub fn on_key(s: &mut State, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
 
-    if s.pipeline_filters_open {
-        if ev.key == rune::Key::Escape {
-            s.close_pipeline_filters();
-            tx.focus("pipeline-filters-toggle", false);
-        }
-        return true;
-    }
-
     if s.pipeline_tree_menu {
         if ev.key == rune::Key::Escape {
             s.close_pipeline_tree_menu();
             tx.focus("pipeline-tree-menu", false);
-        }
-        return true;
-    }
-
-    if let Some(run) = s.pipeline_run_menu.as_ref().map(|run| run.id) {
-        if ev.key == rune::Key::Escape {
-            s.close_pipeline_run_menu();
-            tx.focus(format!("pipeline-run-more-{run}"), false);
-        }
-        return true;
-    }
-
-    if s.pr_copy_link_menu.is_some() {
-        if ev.key == rune::Key::Escape {
-            s.close_pr_copy_link_menu();
         }
         return true;
     }

@@ -3,8 +3,8 @@
 use rune::{ClipboardContent, Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
-    DialogMetrics, Field, IconButton, IconButtonVariant, Kit, Placement, RadioItem, RadioSurface,
-    ScrollBar, SegmentedControl, Spinner, TextArea, TextInput, popover,
+    DialogMetrics, Field, IconButton, IconButtonVariant, Kit, Menu, MenuItem, Placement, RadioItem,
+    RadioSurface, ScrollBar, SegmentedControl, Spinner, TextArea, TextInput, popover,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -53,7 +53,7 @@ pub fn collect(
         out.push(shortcuts_modal(k));
     }
     if s.repo_actions_menu && s.screen == Screen::Repositories && s.selected_repo_ref().is_some() {
-        out.push(repo_actions_menu(s, k));
+        out.extend(repo_actions_menu(s, k));
     }
     if s.repo_search_scope_open
         && s.screen == Screen::Repositories
@@ -151,7 +151,7 @@ pub fn collect(
         out.push(pr_action_menu(s, k));
     }
     if s.pr_copy_link_menu.is_some() && s.selected_pr.is_some() {
-        out.push(pr_copy_link_menu(s, k));
+        out.extend(pr_copy_link_menu(s, k));
     }
     if s.pr_row_menu.is_some() && s.screen == Screen::PullRequests && s.selected_pr.is_none() {
         out.push(pr_row_menu(s, k));
@@ -163,19 +163,19 @@ pub fn collect(
         out.push(pr_preset_rename_popover(s, k));
     }
     if s.pipeline_filters_open && s.screen == Screen::Pipelines && s.run_view.is_none() {
-        out.push(pipeline_filters_popover(s, k));
+        out.extend(pipeline_filters_popover(s, k));
     }
     if let Some(run) = &s.pipeline_run_menu
         && s.screen == Screen::Pipelines
         && s.run_view.is_none()
     {
-        out.push(pipeline_run_menu(s, k, run));
+        out.extend(pipeline_run_menu(s, k, run));
     }
     if let Some(pipeline) = &s.pipeline_detail_menu
         && s.screen == Screen::Pipelines
         && s.run_view.is_none()
     {
-        out.push(pipeline_detail_menu(s, k, pipeline));
+        out.extend(pipeline_detail_menu(s, k, pipeline));
     }
     if s.workspace_menu {
         out.push(super::sidebar::workspace_popover(s, k));
@@ -1492,127 +1492,251 @@ fn pr_row_menu(s: &State, k: &Kit) -> El {
     )
 }
 
+/// Shared key family for the three Pipelines overlay menus. Native [`Menu`] derives the
+/// trigger anchor (`{key}-trigger`) and surface (`{key}-menu`) keys from the menu key.
+pub(super) const PIPELINE_FILTERS_MENU: &str = "pipeline-filters";
+pub(super) const PIPELINE_DETAIL_MENU: &str = "pipeline-detail-more";
+pub(super) fn pipeline_run_menu_key(run_id: i64) -> String {
+    format!("pipeline-run-menu-{run_id}")
+}
+
+const REPO_ACTIONS_MENU: &str = "repo-actions";
+const PR_COPY_LINK_MENU: &str = "pr-copy-link-actions";
+
+/// Build the styled compact native menu shell shared by the migrated menus: DevBridge's raised
+/// surface, border, padding and accent check marks, with the native row metrics, roving focus,
+/// typeahead and viewport-clamped scrolling.
+fn native_menu_surface(k: &Kit, menu: Menu, min_width: f32) -> Menu {
+    menu.min_width(min_width)
+        .padding(6.0)
+        .surface_fill(k.c.surface_raised)
+        .inner_border(1.0)
+        .border_color(k.alpha(k.c.std_border, 0.5))
+        .check_color(k.c.icon_accent)
+}
+
+/// A read-only header row inside a native menu, matching the faint menu-title line used before
+/// migration. It is a [`Menu::custom`] row so it stays out of roving focus and typeahead.
+fn native_menu_header(k: &Kit, label: impl Into<String>) -> El {
+    let label = label.into();
+    row().w_full().padding(6.0).pl(12.0).pb(5.0).child(
+        text(label)
+            .font(k.ty.small_medium)
+            .color(k.c.text_faint)
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate(),
+    )
+}
+
+/// One native menu item with the existing DevBridge icon ink, shortcut and optional check state.
+#[allow(clippy::too_many_arguments)]
+fn native_action_item(
+    k: &Kit,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    shortcut: &str,
+    checked: Option<bool>,
+    disabled: bool,
+    danger: bool,
+    key: impl Into<String>,
+    help: &'static str,
+) -> MenuItem {
+    let selected = checked == Some(true);
+    let fg = if disabled {
+        k.c.text_faint
+    } else if danger {
+        k.c.danger.fg
+    } else if selected {
+        k.c.icon_accent
+    } else {
+        k.c.icon_muted
+    };
+    let mut item = MenuItem::new(label)
+        .key(key)
+        .lead(icon(glyph, 14.0).color(fg))
+        .help(help)
+        .disabled(disabled)
+        .danger(danger);
+    if !shortcut.is_empty() {
+        item = item.shortcut(shortcut.to_string());
+    }
+    if let Some(on) = checked {
+        item = item.checked(on);
+    }
+    item
+}
+
+/// Trigger wrapper for the Pipelines filter menu: the toolbar button keeps its own key and press
+/// handler while the native menu supplies the anchor, ARIA state and focus return.
+pub(super) fn pipeline_filters_trigger(k: &Kit, open: bool, trigger: El) -> El {
+    Menu::new(PIPELINE_FILTERS_MENU)
+        .trigger(trigger)
+        .open(open)
+        .build_trigger(k)
+}
+
+/// Trigger wrapper for the pipeline definition actions menu.
+pub(super) fn pipeline_detail_trigger(k: &Kit, open: bool, trigger: El) -> El {
+    Menu::new(PIPELINE_DETAIL_MENU)
+        .trigger(trigger)
+        .open(open)
+        .build_trigger(k)
+}
+
+/// Trigger wrapper for a run row's overflow menu.
+pub(super) fn pipeline_run_trigger(k: &Kit, run_id: i64, open: bool, trigger: El) -> El {
+    Menu::new(pipeline_run_menu_key(run_id))
+        .trigger(trigger)
+        .open(open)
+        .build_trigger(k)
+}
+
+/// Trigger wrapper for the repository workspace overflow menu.
+pub(super) fn repo_actions_trigger(k: &Kit, open: bool, trigger: El) -> El {
+    Menu::new(REPO_ACTIONS_MENU)
+        .trigger(trigger)
+        .open(open)
+        .build_trigger(k)
+}
+
+/// Trigger wrapper for the PR header copy-link split-button menu.
+pub(super) fn pr_copy_link_trigger(k: &Kit, open: bool, trigger: El) -> El {
+    Menu::new(PR_COPY_LINK_MENU)
+        .trigger(trigger)
+        .open(open)
+        .build_trigger(k)
+}
+
 /// The Pipelines filter popover. Secondary facets (Disabled definition runs, saved Only problems,
-/// My pipelines, Has recent run) live here so the overview keeps one compact toolbar row.
-fn pipeline_filters_popover(s: &State, k: &Kit) -> El {
+/// My pipelines, Has recent run) live in a native menu so the overview keeps one compact toolbar
+/// row while the menu owns roving focus, typeahead, Escape/outside dismissal and scrolling.
+fn pipeline_filters_popover(s: &State, k: &Kit) -> Vec<El> {
     let canceled =
         super::pipeline_view::status_facet_count(s, crate::state::PipelineStatusFilter::Canceled);
     let completed =
         super::pipeline_view::status_facet_count(s, crate::state::PipelineStatusFilter::Completed);
     let canceled_count = canceled.to_string();
     let completed_count = completed.to_string();
-    let mut rows = col().w(268.0).gap(2.0);
-    rows = rows
-        .child(action_menu_item(
-            k,
-            &icons::CLOSE,
-            "Canceled",
-            &canceled_count,
-            s.pipeline_status == crate::state::PipelineStatusFilter::Canceled
-                && !s.pipeline_problems_only,
-            false,
-            false,
-            "pipeline-status-canceled",
-            "Show canceled runs",
-            |s: &mut State| {
-                s.set_pipeline_status_filter(crate::state::PipelineStatusFilter::Canceled)
-            },
-        ))
-        .child(action_menu_item(
-            k,
-            &icons::CHECK,
-            "Completed",
-            &completed_count,
-            s.pipeline_status == crate::state::PipelineStatusFilter::Completed
-                && !s.pipeline_problems_only,
-            false,
-            false,
-            "pipeline-status-completed",
-            "Show completed runs with other results",
-            |s: &mut State| {
-                s.set_pipeline_status_filter(crate::state::PipelineStatusFilter::Completed)
-            },
-        ))
-        .child(action_menu_item(
-            k,
-            &icons::STOP,
-            "Disabled pipelines",
-            "",
-            s.pipeline_status == crate::state::PipelineStatusFilter::Disabled
-                && !s.pipeline_problems_only,
-            false,
-            false,
-            "pipeline-status-disabled",
-            "Show runs from definitions paused or disabled in Azure DevOps",
-            |s: &mut State| {
-                s.set_pipeline_status_filter(crate::state::PipelineStatusFilter::Disabled)
-            },
-        ))
-        .child(action_menu_item(
-            k,
-            &icons::WARNING,
-            "Only problems",
-            "",
-            s.pipeline_problems_only,
-            false,
-            false,
-            "pipeline-only-problems",
-            "Saved view: failed or currently running runs",
-            |s: &mut State| s.set_pipeline_problems_only(!s.pipeline_problems_only),
-        ))
-        .child(action_menu_item(
-            k,
-            &icons::CHECK,
-            "My pipelines",
-            "",
-            s.pipeline_mine_only,
-            false,
-            false,
-            "pipeline-filter-mine",
-            "Pipelines with a cached run requested by you",
-            |s: &mut State| s.pipeline_mine_only = !s.pipeline_mine_only,
-        ))
-        .child(action_menu_item(
-            k,
-            &icons::CLOCK,
-            "Has recent run",
-            "",
-            s.pipeline_recent_only,
-            false,
-            false,
-            "pipeline-filter-recent",
-            "Runs queued in the last 24 hours",
-            |s: &mut State| s.pipeline_recent_only = !s.pipeline_recent_only,
-        ));
-    let body = col()
-        .key("pipeline-filters-card")
-        .padding(6.0)
-        .gap(3.0)
-        .role("menu")
-        .label("Pipeline filters")
-        .child(
-            row().w_full().padding(6.0).pb(2.0).child(
-                text("Pipeline filters")
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint)
-                    .grow(1.0),
-            ),
-        )
-        .child(rows);
-    popover::anchored(
+    let menu = native_menu_surface(
         k,
-        popover::raised(k, body, k.radius.md)
-            .modal(true, |s: &mut State| s.close_pipeline_filters()),
-        "pipeline-filters-toggle",
-        Placement::BottomStart,
-        6.0,
+        Menu::new(PIPELINE_FILTERS_MENU)
+            .label("Pipeline filters")
+            .custom(native_menu_header(k, "Pipeline filters"))
+            .item(
+                native_action_item(
+                    k,
+                    &icons::CLOSE,
+                    "Canceled",
+                    &canceled_count,
+                    Some(
+                        s.pipeline_status == crate::state::PipelineStatusFilter::Canceled
+                            && !s.pipeline_problems_only,
+                    ),
+                    false,
+                    false,
+                    "pipeline-status-canceled",
+                    "Show canceled runs",
+                )
+                .on_select(|s: &mut State| {
+                    s.set_pipeline_status_filter(crate::state::PipelineStatusFilter::Canceled)
+                }),
+            )
+            .item(
+                native_action_item(
+                    k,
+                    &icons::CHECK,
+                    "Completed",
+                    &completed_count,
+                    Some(
+                        s.pipeline_status == crate::state::PipelineStatusFilter::Completed
+                            && !s.pipeline_problems_only,
+                    ),
+                    false,
+                    false,
+                    "pipeline-status-completed",
+                    "Show completed runs with other results",
+                )
+                .on_select(|s: &mut State| {
+                    s.set_pipeline_status_filter(crate::state::PipelineStatusFilter::Completed)
+                }),
+            )
+            .item(
+                native_action_item(
+                    k,
+                    &icons::STOP,
+                    "Disabled pipelines",
+                    "",
+                    Some(
+                        s.pipeline_status == crate::state::PipelineStatusFilter::Disabled
+                            && !s.pipeline_problems_only,
+                    ),
+                    false,
+                    false,
+                    "pipeline-status-disabled",
+                    "Show runs from definitions paused or disabled in Azure DevOps",
+                )
+                .on_select(|s: &mut State| {
+                    s.set_pipeline_status_filter(crate::state::PipelineStatusFilter::Disabled)
+                }),
+            )
+            .item(
+                native_action_item(
+                    k,
+                    &icons::WARNING,
+                    "Only problems",
+                    "",
+                    Some(s.pipeline_problems_only),
+                    false,
+                    false,
+                    "pipeline-only-problems",
+                    "Saved view: failed or currently running runs",
+                )
+                .on_select(|s: &mut State| s.set_pipeline_problems_only(!s.pipeline_problems_only)),
+            )
+            .item(
+                native_action_item(
+                    k,
+                    &icons::CHECK,
+                    "My pipelines",
+                    "",
+                    Some(s.pipeline_mine_only),
+                    false,
+                    false,
+                    "pipeline-filter-mine",
+                    "Pipelines with a cached run requested by you",
+                )
+                .on_select(|s: &mut State| s.pipeline_mine_only = !s.pipeline_mine_only),
+            )
+            .item(
+                native_action_item(
+                    k,
+                    &icons::CLOCK,
+                    "Has recent run",
+                    "",
+                    Some(s.pipeline_recent_only),
+                    false,
+                    false,
+                    "pipeline-filter-recent",
+                    "Runs queued in the last 24 hours",
+                )
+                .on_select(|s: &mut State| s.pipeline_recent_only = !s.pipeline_recent_only),
+            ),
+        280.0,
     )
+    .placement(Placement::BottomStart)
+    .gutter(6.0)
+    .open(s.pipeline_filters_open)
+    .on_close(|s: &mut State| s.close_pipeline_filters())
+    .focus_return("pipeline-filters-toggle");
+    let mut layer = Vec::new();
+    menu.build_overlay(k, &mut layer);
+    layer
 }
 
 /// The definition header's more-options menu: enable, disable, pause or resume the pipeline
-/// through the existing confirmation flow.
-fn pipeline_detail_menu(s: &State, k: &Kit, pipeline: &crate::model::Pipeline) -> El {
-    let mut rows = col().gap(2.0).w_full();
+/// through the existing confirmation flow. The title line is a read-only native custom row.
+fn pipeline_detail_menu(s: &State, k: &Kit, pipeline: &crate::model::Pipeline) -> Vec<El> {
     let request = |status: PipelineQueueStatus| {
         let pipeline = pipeline.clone();
         move |s: &mut State| {
@@ -1620,91 +1744,84 @@ fn pipeline_detail_menu(s: &State, k: &Kit, pipeline: &crate::model::Pipeline) -
             s.request_pipeline_queue_status(&pipeline, status);
         }
     };
+    let mut menu = Menu::new(PIPELINE_DETAIL_MENU)
+        .label("Pipeline actions")
+        .custom(native_menu_header(k, pipeline.name.clone()));
     if pipeline.paused {
-        rows = rows.child(action_menu_item(
-            k,
-            &icons::PLAY,
-            "Resume",
-            "",
-            false,
-            false,
-            false,
-            "pipeline-detail-resume",
-            "Resume new runs for this pipeline",
-            request(PipelineQueueStatus::Enabled),
-        ));
-    } else if pipeline.disabled {
-        rows = rows.child(action_menu_item(
-            k,
-            &icons::PLAY,
-            "Enable",
-            "",
-            false,
-            false,
-            false,
-            "pipeline-detail-toggle",
-            "Enable this pipeline in Azure DevOps",
-            request(PipelineQueueStatus::Enabled),
-        ));
-    } else {
-        rows = rows
-            .child(action_menu_item(
+        menu = menu.item(
+            native_action_item(
                 k,
-                &icons::STOP,
-                "Disable",
+                &icons::PLAY,
+                "Resume",
                 "",
+                None,
                 false,
+                false,
+                "pipeline-detail-resume",
+                "Resume new runs for this pipeline",
+            )
+            .on_select(request(PipelineQueueStatus::Enabled)),
+        );
+    } else if pipeline.disabled {
+        menu = menu.item(
+            native_action_item(
+                k,
+                &icons::PLAY,
+                "Enable",
+                "",
+                None,
                 false,
                 false,
                 "pipeline-detail-toggle",
-                "Disable this pipeline in Azure DevOps",
-                request(PipelineQueueStatus::Disabled),
-            ))
-            .child(action_menu_item(
-                k,
-                &icons::CLOCK,
-                "Pause",
-                "",
-                false,
-                false,
-                false,
-                "pipeline-detail-pause",
-                "Pause new runs for this pipeline",
-                request(PipelineQueueStatus::Paused),
-            ));
+                "Enable this pipeline in Azure DevOps",
+            )
+            .on_select(request(PipelineQueueStatus::Enabled)),
+        );
+    } else {
+        menu = menu
+            .item(
+                native_action_item(
+                    k,
+                    &icons::STOP,
+                    "Disable",
+                    "",
+                    None,
+                    false,
+                    false,
+                    "pipeline-detail-toggle",
+                    "Disable this pipeline in Azure DevOps",
+                )
+                .on_select(request(PipelineQueueStatus::Disabled)),
+            )
+            .item(
+                native_action_item(
+                    k,
+                    &icons::CLOCK,
+                    "Pause",
+                    "",
+                    None,
+                    false,
+                    false,
+                    "pipeline-detail-pause",
+                    "Pause new runs for this pipeline",
+                )
+                .on_select(request(PipelineQueueStatus::Paused)),
+            );
     }
-    let body = col()
-        .key("pipeline-detail-more-menu")
-        .w(220.0)
-        .padding(6.0)
-        .gap(3.0)
-        .role("menu")
-        .label("Pipeline actions")
-        .child(
-            row().w_full().padding(6.0).pb(2.0).child(
-                text(pipeline.name.clone())
-                    .font(k.ty.small_medium)
-                    .color(k.c.text_faint)
-                    .grow(1.0)
-                    .truncate(),
-            ),
-        )
-        .child(rows);
-    let _ = s;
-    popover::anchored(
-        k,
-        popover::raised(k, body, k.radius.md)
-            .modal(true, |s: &mut State| s.close_pipeline_detail_menu()),
-        "pipeline-detail-more",
-        Placement::BottomEnd,
-        6.0,
-    )
+    let menu = native_menu_surface(k, menu, 220.0)
+        .placement(Placement::BottomEnd)
+        .gutter(6.0)
+        .open(s.pipeline_detail_menu.is_some())
+        .on_close(|s: &mut State| s.close_pipeline_detail_menu())
+        .focus_return("pipeline-detail-more");
+    let mut layer = Vec::new();
+    menu.build_overlay(k, &mut layer);
+    layer
 }
 
 /// A run row's compact overflow actions. Cancel remains reachable through the row's subtle icon
 /// as well, while run again, ADO and pipeline details avoid a loud inline action strip.
-fn pipeline_run_menu(s: &State, k: &Kit, run: &PipelineRun) -> El {
-    let run_key = run.key();
+fn pipeline_run_menu(s: &State, k: &Kit, run: &PipelineRun) -> Vec<El> {
     let pipeline = s
         .snapshots
         .values()
@@ -1721,140 +1838,136 @@ fn pipeline_run_menu(s: &State, k: &Kit, run: &PipelineRun) -> El {
     let running = run.running();
     let cancel_run = run.clone();
     let pr_id = s.pipeline_run_pr_target(run).map(|(id, _)| id);
-    let mut rows = col().gap(2.0).w_full();
-    rows = rows
-        .child(action_menu_item(
-            k,
-            &icons::CLOCK,
-            "Open run",
-            "",
-            false,
-            false,
-            false,
-            format!("pipeline-run-menu-open-{}", run.id),
-            "Open this run's timeline and logs",
-            move |s: &mut State| {
+    let header = match pr_id {
+        Some(pr_id) => format!(
+            "{} #{} (pull request #{pr_id})",
+            run.pipeline_name, run.build_number
+        ),
+        None => format!("{} #{}", run.pipeline_name, run.build_number),
+    };
+    let mut menu = Menu::new(pipeline_run_menu_key(run.id))
+        .label("Run actions")
+        .custom(native_menu_header(k, header))
+        .item(
+            native_action_item(
+                k,
+                &icons::CLOCK,
+                "Open run",
+                "",
+                None,
+                false,
+                false,
+                format!("pipeline-run-menu-open-{}", run.id),
+                "Open this run's timeline and logs",
+            )
+            .on_select(move |s: &mut State| {
                 s.close_pipeline_run_menu();
                 s.select_run(&run_open);
-            },
-        ))
-        .child(action_menu_item_tx(
-            k,
-            &icons::PLAY,
-            "Run again",
-            "",
-            false,
-            false,
-            false,
-            format!("pipeline-run-menu-rerun-{}", run.id),
-            "Open the trigger form prefilled from this run",
-            {
-                let run = run_again;
-                move |s: &mut State, _: &mut rune::Tx| {
-                    s.close_pipeline_run_menu();
-                    s.rerun_run(&run);
-                }
-            },
-        ));
+            }),
+        )
+        .item(
+            native_action_item(
+                k,
+                &icons::PLAY,
+                "Run again",
+                "",
+                None,
+                false,
+                false,
+                format!("pipeline-run-menu-rerun-{}", run.id),
+                "Open the trigger form prefilled from this run",
+            )
+            .on_select_tx(move |s: &mut State, _: &mut rune::Tx| {
+                s.close_pipeline_run_menu();
+                s.rerun_run(&run_again);
+            }),
+        );
     if pr_id.is_some() {
         let pr_run = run.clone();
-        rows = rows.child(action_menu_item(
-            k,
-            &icons::PULL_REQUEST,
-            "Open pull request",
-            "",
-            false,
-            false,
-            false,
-            format!("pipeline-run-menu-pr-{}", run.id),
-            "Open the pull request for this run in DevBridge",
-            move |s: &mut State| {
+        menu = menu.item(
+            native_action_item(
+                k,
+                &icons::PULL_REQUEST,
+                "Open pull request",
+                "",
+                None,
+                false,
+                false,
+                format!("pipeline-run-menu-pr-{}", run.id),
+                "Open the pull request for this run in DevBridge",
+            )
+            .on_select(move |s: &mut State| {
                 s.close_pipeline_run_menu();
                 s.open_pipeline_run_pr(&pr_run);
-            },
-        ));
+            }),
+        );
     }
-    rows = rows.child(action_menu_item_tx(
-        k,
-        &icons::EXTERNAL,
-        "Open in Azure DevOps",
-        "",
-        false,
-        false,
-        false,
-        format!("pipeline-run-menu-ado-{}", run.id),
-        "Open this run in Azure DevOps in the default browser",
-        move |s: &mut State, tx: &mut rune::Tx| {
+    menu = menu.item(
+        native_action_item(
+            k,
+            &icons::EXTERNAL,
+            "Open in Azure DevOps",
+            "",
+            None,
+            false,
+            false,
+            format!("pipeline-run-menu-ado-{}", run.id),
+            "Open this run in Azure DevOps in the default browser",
+        )
+        .on_select_tx(move |s: &mut State, tx: &mut rune::Tx| {
             s.close_pipeline_run_menu();
             open_external(tx, &open_url);
-        },
-    ));
+        }),
+    );
     if let Some(pipeline) = pipeline {
-        rows = rows.child(action_menu_item(
-            k,
-            &icons::PIPELINE,
-            "View pipeline details",
-            "",
-            false,
-            false,
-            false,
-            format!("pipeline-run-menu-pipeline-{}", run.id),
-            "Open the pipeline definition, action buttons and recent runs",
-            move |s: &mut State| {
+        menu = menu.item(
+            native_action_item(
+                k,
+                &icons::PIPELINE,
+                "View pipeline details",
+                "",
+                None,
+                false,
+                false,
+                format!("pipeline-run-menu-pipeline-{}", run.id),
+                "Open the pipeline definition, action buttons and recent runs",
+            )
+            .on_select(move |s: &mut State| {
                 s.close_pipeline_run_menu();
                 s.select_pipeline(&pipeline);
-            },
-        ));
+            }),
+        );
     }
     if running {
-        rows = rows.child(action_menu_item(
-            k,
-            &icons::STOP,
-            "Cancel",
-            "",
-            false,
-            false,
-            true,
-            format!("pipeline-run-menu-cancel-{}", run.id),
-            "Cancel this running run",
-            move |s: &mut State| {
+        menu = menu.item(
+            native_action_item(
+                k,
+                &icons::STOP,
+                "Cancel",
+                "",
+                None,
+                false,
+                true,
+                format!("pipeline-run-menu-cancel-{}", run.id),
+                "Cancel this running run",
+            )
+            .on_select(move |s: &mut State| {
                 s.close_pipeline_run_menu();
                 s.request_cancel(&cancel_run);
-            },
-        ));
+            }),
+        );
     }
-    let body = col()
-        .key("pipeline-run-menu-card")
-        .w(256.0)
-        .padding(6.0)
-        .gap(3.0)
-        .role("menu")
-        .label("Run actions")
-        .child(
-            row().w_full().padding(6.0).pb(2.0).child(
-                text(match pr_id {
-                    Some(pr_id) => format!(
-                        "{} #{} (pull request #{pr_id})",
-                        run.pipeline_name, run.build_number
-                    ),
-                    None => format!("{} #{}", run.pipeline_name, run.build_number),
-                })
-                .font(k.ty.small_medium)
-                .color(k.c.text_faint)
-                .grow(1.0)
-                .truncate(),
-            ),
-        )
-        .child(rows);
-    let _ = run_key;
-    popover::anchored(
-        k,
-        popover::raised(k, body, k.radius.md)
-            .modal(true, |s: &mut State| s.close_pipeline_run_menu()),
-        &format!("pipeline-run-more-{}", run.id),
-        Placement::BottomEnd,
-        6.0,
-    )
+    let menu = native_menu_surface(k, menu, 256.0)
+        .placement(Placement::BottomEnd)
+        .gutter(6.0)
+        .open(s.pipeline_run_menu.is_some())
+        .on_close(|s: &mut State| s.close_pipeline_run_menu())
+        // The overflow button itself opts out of Tab focus inside the focusable run row, so the
+        // native menu hands focus back to that row when it closes.
+        .focus_return(super::pipeline_view::pipeline_run_key(run));
+    let mut layer = Vec::new();
+    menu.build_overlay(k, &mut layer);
+    layer
 }
 
 fn pr_action_menu(s: &State, k: &Kit) -> El {
@@ -2592,9 +2705,9 @@ fn with_menu_key_nav(body: El, order: Vec<String>) -> El {
 
 /// The PR detail header's copy-link menu: the default plain link and the explicit web link that
 /// adds `devbridge=web`. Both items close the menu and copy only on press.
-fn pr_copy_link_menu(s: &State, k: &Kit) -> El {
+fn pr_copy_link_menu(s: &State, k: &Kit) -> Vec<El> {
     let Some(pr) = &s.pr_copy_link_menu else {
-        return el();
+        return Vec::new();
     };
     let plain_url = canonical_web_url(&pr.web_url);
     let web_url = browser_web_url(&pr.web_url);
@@ -2606,21 +2719,23 @@ fn pr_copy_link_menu(s: &State, k: &Kit) -> El {
     let web_feedback = web_key.to_string();
     let plain_title = title.clone();
     let web_title = title;
-    let rows = with_menu_key_nav(
-        col()
-            .w_full()
-            .gap(1.0)
-            .child(action_menu_item_tx(
-                k,
-                &icons::LINK,
-                "Copy link",
-                "",
-                false,
-                disabled,
-                false,
-                plain_key,
-                "Copy the plain Azure DevOps pull request link",
-                move |s: &mut State, tx: &mut rune::Tx| {
+    let menu = native_menu_surface(
+        k,
+        Menu::new(PR_COPY_LINK_MENU)
+            .label("Copy pull request link")
+            .item(
+                native_action_item(
+                    k,
+                    &icons::LINK,
+                    "Copy link",
+                    "",
+                    None,
+                    disabled,
+                    false,
+                    plain_key,
+                    "Copy the plain Azure DevOps pull request link",
+                )
+                .on_select_tx(move |s: &mut State, tx: &mut rune::Tx| {
                     s.close_pr_copy_link_menu();
                     s.copy_link(
                         Some(&plain_feedback),
@@ -2629,19 +2744,21 @@ fn pr_copy_link_menu(s: &State, k: &Kit) -> El {
                         Some("Pull request link copied".into()),
                         tx,
                     );
-                },
-            ))
-            .child(action_menu_item_tx(
-                k,
-                &icons::GLOBE,
-                "Copy web link",
-                "",
-                false,
-                disabled,
-                false,
-                web_key,
-                "Copy an Azure DevOps pull request link that opens in the browser",
-                move |s: &mut State, tx: &mut rune::Tx| {
+                }),
+            )
+            .item(
+                native_action_item(
+                    k,
+                    &icons::GLOBE,
+                    "Copy web link",
+                    "",
+                    None,
+                    disabled,
+                    false,
+                    web_key,
+                    "Copy an Azure DevOps pull request link that opens in the browser",
+                )
+                .on_select_tx(move |s: &mut State, tx: &mut rune::Tx| {
                     s.close_pr_copy_link_menu();
                     s.copy_link(
                         Some(&web_feedback),
@@ -2650,26 +2767,18 @@ fn pr_copy_link_menu(s: &State, k: &Kit) -> El {
                         Some("Pull request web link copied".into()),
                         tx,
                     );
-                },
-            )),
-        vec![plain_key.to_string(), web_key.to_string()],
-    );
-    let body = col()
-        .key("pr-copy-link-menu-card")
-        .w(240.0)
-        .padding(6.0)
-        .gap(1.0)
-        .role("menu")
-        .label("Copy pull request link")
-        .child(rows);
-    popover::anchored(
-        k,
-        popover::raised(k, body, k.radius.md)
-            .modal(true, |s: &mut State| s.close_pr_copy_link_menu()),
-        "pr-copy-link-menu",
-        Placement::BottomEnd,
-        4.0,
+                }),
+            ),
+        240.0,
     )
+    .placement(Placement::BottomEnd)
+    .gutter(4.0)
+    .open(s.pr_copy_link_menu.is_some())
+    .on_close(|s: &mut State| s.close_pr_copy_link_menu())
+    .focus_return("pr-copy-link-menu");
+    let mut layer = Vec::new();
+    menu.build_overlay(k, &mut layer);
+    layer
 }
 
 /// The Refs toolbar's single More actions menu. Opening it never writes; each item is an
@@ -3039,85 +3148,76 @@ fn branch_policy_popover(s: &State, k: &Kit) -> El {
     )
 }
 
-fn repo_actions_menu(s: &State, k: &Kit) -> El {
+fn repo_actions_menu(s: &State, k: &Kit) -> Vec<El> {
     let Some(repo) = s.selected_repo_ref() else {
-        return el();
+        return Vec::new();
     };
     let favourite = s.is_favorite("repo", &repo.org_url, &repo.project, &repo.id);
-    let rows = col()
-        .w_full()
-        .gap(1.0)
-        .child(action_menu_item(
-            k,
-            &icons::STAR,
-            if favourite {
-                "Unpin this repository"
-            } else {
-                "Pin this repository"
-            },
-            "",
-            favourite,
-            false,
-            false,
-            "repo-menu-favorite",
-            "Pin or unpin this repository in the sidebar",
-            {
-                let repo = repo.clone();
-                move |s: &mut State| {
-                    s.toggle_favorite("repo", &repo.org_url, &repo.project, &repo.id, &repo.name);
-                    s.close_repo_actions_menu();
-                }
-            },
-        ))
-        .child(action_menu_item_tx(
-            k,
-            &icons::EXTERNAL,
-            "Open in Azure DevOps",
-            "",
-            false,
-            false,
-            false,
-            "repo-menu-ado",
-            "Open this repository in the browser",
-            {
-                let url = repo.web_url.clone();
-                move |s: &mut State, tx: &mut rune::Tx| {
-                    s.close_repo_actions_menu();
-                    open_external(tx, &url);
-                }
-            },
-        ));
-    let body = col()
-        .key("repo-actions-menu-card")
-        .w(280.0)
-        .padding(6.0)
-        .gap(3.0)
-        .role("menu")
-        .label("Repository actions")
-        .child(
-            row()
-                .w_full()
-                .padding(6.0)
-                .pb(2.0)
-                .gap(7.0)
-                .center_y()
-                .child(
-                    text(repo.name.clone())
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint)
-                        .grow(1.0)
-                        .truncate(),
-                ),
-        )
-        .child(rows);
-    popover::anchored(
+    let menu = native_menu_surface(
         k,
-        popover::raised(k, body, k.radius.md)
-            .modal(true, |s: &mut State| s.close_repo_actions_menu()),
-        "repo-actions-menu-toggle",
-        Placement::BottomEnd,
-        6.0,
+        Menu::new(REPO_ACTIONS_MENU)
+            .label("Repository actions")
+            .custom(native_menu_header(k, repo.name.clone()))
+            .item(
+                native_action_item(
+                    k,
+                    &icons::STAR,
+                    if favourite {
+                        "Unpin this repository"
+                    } else {
+                        "Pin this repository"
+                    },
+                    "",
+                    Some(favourite),
+                    false,
+                    false,
+                    "repo-menu-favorite",
+                    "Pin or unpin this repository in the sidebar",
+                )
+                .on_select({
+                    let repo = repo.clone();
+                    move |s: &mut State| {
+                        s.toggle_favorite(
+                            "repo",
+                            &repo.org_url,
+                            &repo.project,
+                            &repo.id,
+                            &repo.name,
+                        );
+                        s.close_repo_actions_menu();
+                    }
+                }),
+            )
+            .item(
+                native_action_item(
+                    k,
+                    &icons::EXTERNAL,
+                    "Open in Azure DevOps",
+                    "",
+                    None,
+                    false,
+                    false,
+                    "repo-menu-ado",
+                    "Open this repository in the browser",
+                )
+                .on_select_tx({
+                    let url = repo.web_url.clone();
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_repo_actions_menu();
+                        open_external(tx, &url);
+                    }
+                }),
+            ),
+        280.0,
     )
+    .placement(Placement::BottomEnd)
+    .gutter(6.0)
+    .open(s.repo_actions_menu)
+    .on_close(|s: &mut State| s.close_repo_actions_menu())
+    .focus_return("repo-actions-menu-toggle");
+    let mut layer = Vec::new();
+    menu.build_overlay(k, &mut layer);
+    layer
 }
 
 /// The Files search-scope menu: two options with a one-line description and a checkmark for the

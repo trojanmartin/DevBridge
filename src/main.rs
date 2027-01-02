@@ -12200,7 +12200,7 @@ mod tests {
         assert!(runtime.find(&storefront).is_none());
 
         click(&mut runtime, "pipeline-filters-toggle");
-        assert!(runtime.find("pipeline-filters-card").is_some());
+        assert!(runtime.find("pipeline-filters-menu").is_some());
         for key in [
             "pipeline-status-disabled",
             "pipeline-only-problems",
@@ -12233,7 +12233,7 @@ mod tests {
             Some("1")
         );
         press(&mut runtime, plain_key(rune::Key::Escape));
-        assert!(runtime.find("pipeline-filters-card").is_none());
+        assert!(runtime.find("pipeline-filters-menu").is_none());
         assert!(runtime.find("pipeline-filter-chip-problems").is_some());
 
         click(&mut runtime, "pipeline-filters-clear");
@@ -13934,7 +13934,7 @@ mod tests {
             runtime.frame(1.0 / 60.0);
         }
         let card = runtime
-            .presented("pipeline-filters-card")
+            .presented("pipeline-filters-menu")
             .expect("filters popover")
             .0;
         assert!(
@@ -14055,7 +14055,7 @@ mod tests {
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
-        assert!(runtime.find("pipeline-run-menu-card").is_some());
+        assert!(runtime.find("pipeline-run-menu-3120-menu").is_some());
         assert!(runtime.find("pipeline-run-menu-open-3120").is_some());
         assert!(runtime.find("pipeline-run-menu-rerun-3120").is_some());
         assert!(runtime.find("pipeline-run-menu-ado-3120").is_some());
@@ -14065,7 +14065,7 @@ mod tests {
         for _ in 0..3 {
             runtime.frame(1.0 / 60.0);
         }
-        assert!(runtime.find("pipeline-run-menu-card").is_none());
+        assert!(runtime.find("pipeline-run-menu-3120-menu").is_none());
 
         click(&mut runtime, "pipeline-run-more-8842");
         for _ in 0..3 {
@@ -23342,7 +23342,7 @@ mod tests {
                 click(&mut runtime, "pr-copy-link-menu");
                 settle(&mut runtime);
                 assert!(
-                    runtime.find("pr-copy-link-menu-card").is_some(),
+                    runtime.find("pr-copy-link-actions-menu").is_some(),
                     "{theme} {size:?}"
                 );
                 assert!(runtime.find("pr-copy-link-plain").is_some());
@@ -33849,8 +33849,8 @@ mod tests {
                     .state
                     .is_favorite("repo", &repo.org_url, &repo.project, &repo.id);
             click(&mut runtime, "repo-actions-menu-toggle");
-            assert!(runtime.find("repo-actions-menu-card").is_some());
-            let menu = keyed_rect(&runtime, "repo-actions-menu-card");
+            assert!(runtime.find("repo-actions-menu").is_some());
+            let menu = keyed_rect(&runtime, "repo-actions-menu");
             assert!(
                 menu[0] >= 0.0
                     && menu[0] + menu[2] <= size.0
@@ -33876,7 +33876,7 @@ mod tests {
                 "the favourite action updates the repository at {size:?}"
             );
             assert!(
-                runtime.find("repo-actions-menu-card").is_none(),
+                runtime.find("repo-actions-menu").is_none(),
                 "choosing an action closes the overflow at {size:?}"
             );
 
@@ -46356,9 +46356,9 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
 
                 click(&mut runtime, "pipeline-filters-toggle");
                 settle(&mut runtime);
-                assert!(runtime.find("pipeline-filters-card").is_some());
+                assert!(runtime.find("pipeline-filters-menu").is_some());
                 let trigger = keyed_rect(&runtime, "pipeline-filters-toggle");
-                let card = keyed_rect(&runtime, "pipeline-filters-card");
+                let card = keyed_rect(&runtime, "pipeline-filters-menu");
                 let open = element_info(&runtime, "pipeline-filters-toggle");
                 assert_eq!(open.expanded, Some(true), "{theme:?} {size:?}");
                 assert!(
@@ -46390,9 +46390,9 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
 
                 click(&mut runtime, "pipeline-filter-mine");
                 assert!(runtime.state.pipeline_mine_only);
-                assert!(runtime.find("pipeline-filters-card").is_some());
+                assert!(runtime.find("pipeline-filters-menu").is_some());
                 click(&mut runtime, "pipeline-filters-toggle");
-                assert!(runtime.find("pipeline-filters-card").is_none());
+                assert!(runtime.find("pipeline-filters-menu").is_none());
                 assert!(!runtime.state.pipeline_filters_open);
                 assert!(
                     runtime.state.pipeline_mine_only,
@@ -46405,9 +46405,9 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
 
                 click(&mut runtime, "pipeline-filters-toggle");
                 settle(&mut runtime);
-                assert!(runtime.find("pipeline-filters-card").is_some());
+                assert!(runtime.find("pipeline-filters-menu").is_some());
                 press(&mut runtime, plain_key(rune::Key::Escape));
-                assert!(runtime.find("pipeline-filters-card").is_none());
+                assert!(runtime.find("pipeline-filters-menu").is_none());
                 assert!(!runtime.state.pipeline_filters_open);
                 assert_eq!(
                     runtime.presented_focus_key(),
@@ -46417,10 +46417,10 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
 
                 click(&mut runtime, "pipeline-filters-toggle");
                 settle(&mut runtime);
-                assert!(runtime.find("pipeline-filters-card").is_some());
+                assert!(runtime.find("pipeline-filters-menu").is_some());
                 click_at(&mut runtime, (size.0 / 2.0, size.1 - 40.0));
                 assert!(
-                    runtime.find("pipeline-filters-card").is_none(),
+                    runtime.find("pipeline-filters-menu").is_none(),
                     "outside click closes the popover"
                 );
                 assert!(runtime.state.shared.drain().is_empty());
@@ -46436,13 +46436,202 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
             Some(true)
         );
         click(&mut runtime, "pipeline-filters-toggle");
-        assert!(runtime.find("pipeline-filters-card").is_some());
+        assert!(runtime.find("pipeline-filters-menu").is_some());
         assert!(runtime.find("pipeline-tree-menu-panel").is_none());
         assert!(!runtime.state.pipeline_tree_menu);
         assert!(runtime.state.pipeline_run_menu.is_none());
         assert_eq!(
             element_info(&runtime, "pipeline-tree-menu").expanded,
             Some(false)
+        );
+    }
+
+    #[test]
+    fn pipelines_native_menus_keyboard_navigation_activation_and_focus_return() {
+        let mut runtime = render(fixtures::pipelines_overview);
+        click(&mut runtime, "pipeline-filters-toggle");
+        settle(&mut runtime);
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("pipeline-only-problems"),
+            "the saved Only problems row keeps initial focus"
+        );
+        press(&mut runtime, plain_key(rune::Key::Down));
+        assert_eq!(runtime.presented_focus_key(), Some("pipeline-filter-mine"));
+        press(&mut runtime, plain_key(rune::Key::Text(" ".into())));
+        assert!(runtime.state.pipeline_mine_only);
+        assert!(
+            runtime.find("pipeline-filters-menu").is_some(),
+            "toggling a filter keeps the native menu open"
+        );
+        press(&mut runtime, plain_key(rune::Key::Up));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("pipeline-only-problems")
+        );
+        press(&mut runtime, plain_key(rune::Key::Enter));
+        assert!(runtime.state.pipeline_problems_only);
+        press(&mut runtime, plain_key(rune::Key::End));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("pipeline-filter-recent")
+        );
+        press(&mut runtime, plain_key(rune::Key::Home));
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("pipeline-status-canceled")
+        );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+        assert!(runtime.find("pipeline-filters-menu").is_none());
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("pipeline-filters-toggle"),
+            "Escape closes the native menu and returns focus to the trigger"
+        );
+
+        // Native typeahead focuses a matching row without activating it.
+        click(&mut runtime, "pipeline-filters-toggle");
+        settle(&mut runtime);
+        press_text(&mut runtime, "m");
+        assert_eq!(
+            runtime.presented_focus_key(),
+            Some("pipeline-filter-mine"),
+            "typing a label character runs native menu typeahead"
+        );
+        press(&mut runtime, plain_key(rune::Key::Escape));
+
+        // The definition actions menu roves between its items and activates by keyboard.
+        let mut detail = render(fixtures::pipelines_detail);
+        click(&mut detail, "pipeline-detail-more");
+        settle(&mut detail);
+        assert_eq!(detail.presented_focus_key(), Some("pipeline-detail-toggle"));
+        press(&mut detail, plain_key(rune::Key::Down));
+        assert_eq!(detail.presented_focus_key(), Some("pipeline-detail-pause"));
+        press(&mut detail, plain_key(rune::Key::Enter));
+        assert!(
+            detail
+                .state
+                .pipeline_queue_confirm
+                .as_ref()
+                .is_some_and(|(_, status)| {
+                    *status == crate::model::PipelineQueueStatus::Paused
+                }),
+            "Enter activates the focused native menu item"
+        );
+        assert!(detail.find("pipeline-queue-modal").is_some());
+        press(&mut detail, plain_key(rune::Key::Escape));
+        assert!(detail.state.pipeline_queue_confirm.is_none());
+
+        // Row action menus preserve their trigger focus return and outside-click dismissal.
+        let mut run = render(fixtures::pipelines_overview);
+        click(&mut run, "pipeline-run-more-3120");
+        settle(&mut run);
+        assert_eq!(
+            run.presented_focus_key(),
+            Some("pipeline-run-menu-open-3120")
+        );
+        press(&mut run, plain_key(rune::Key::Down));
+        assert_eq!(
+            run.presented_focus_key(),
+            Some("pipeline-run-menu-rerun-3120")
+        );
+        let row_key = run_in_list_key(&run.state, "Platform", 3120);
+        press(&mut run, plain_key(rune::Key::Escape));
+        assert!(run.find("pipeline-run-menu-3120-menu").is_none());
+        assert_eq!(
+            run.presented_focus_key(),
+            Some(row_key.as_str()),
+            "Escape returns focus to the focusable run row that owns the menu trigger"
+        );
+
+        click(&mut run, "pipeline-run-more-3120");
+        settle(&mut run);
+        click_at(&mut run, (600.0, 600.0));
+        assert!(run.find("pipeline-run-menu-3120-menu").is_none());
+        assert_eq!(
+            run.presented_focus_key(),
+            Some(row_key.as_str()),
+            "outside press closes the native menu and restores row focus"
+        );
+    }
+
+    #[test]
+    fn pipelines_native_menus_fit_themes_sizes_and_clamp_scroll_in_short_windows() {
+        for theme in [state::ThemeChoice::Dark, state::ThemeChoice::Light] {
+            for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+                let mut filters = render_sized_theme(fixtures::pipelines_overview, size, theme);
+                click(&mut filters, "pipeline-filters-toggle");
+                settle(&mut filters);
+                let menu = keyed_rect(&filters, "pipeline-filters-menu");
+                assert!(
+                    menu[0] >= -0.5
+                        && menu[1] >= -0.5
+                        && menu[0] + menu[2] <= size.0 + 0.5
+                        && menu[1] + menu[3] <= size.1 + 0.5,
+                    "filters menu fits {theme:?} at {size:?}: {menu:?}"
+                );
+                assert_eq!(
+                    filters.presented_focus_key(),
+                    Some("pipeline-only-problems")
+                );
+                assert!(
+                    text_fit_problems(&filters).is_empty(),
+                    "filters menu clips text for {theme:?} at {size:?}: {:?}",
+                    text_fit_problems(&filters)
+                );
+                press(&mut filters, plain_key(rune::Key::Escape));
+                assert_eq!(
+                    filters.presented_focus_key(),
+                    Some("pipeline-filters-toggle")
+                );
+
+                let mut detail = render_sized_theme(fixtures::pipelines_detail, size, theme);
+                click(&mut detail, "pipeline-detail-more");
+                settle(&mut detail);
+                let menu = keyed_rect(&detail, "pipeline-detail-more-menu");
+                assert!(
+                    menu[0] >= -0.5
+                        && menu[1] >= -0.5
+                        && menu[0] + menu[2] <= size.0 + 0.5
+                        && menu[1] + menu[3] <= size.1 + 0.5,
+                    "detail menu fits {theme:?} at {size:?}: {menu:?}"
+                );
+                assert_eq!(detail.presented_focus_key(), Some("pipeline-detail-toggle"));
+                assert!(
+                    text_fit_problems(&detail).is_empty(),
+                    "detail menu clips text for {theme:?} at {size:?}: {:?}",
+                    text_fit_problems(&detail)
+                );
+            }
+        }
+
+        // Short windows clamp the native menu inside the viewport and let its rows scroll.
+        let mut tiny = render_sized(fixtures::pipelines_overview, (1040.0, 300.0));
+        click(&mut tiny, "pipeline-filters-toggle");
+        settle(&mut tiny);
+        let menu = keyed_rect(&tiny, "pipeline-filters-menu");
+        assert!(
+            menu[1] >= -0.5 && menu[1] + menu[3] <= 300.5,
+            "menu clamps inside a short window: {menu:?}"
+        );
+        assert!(
+            menu[3] < 203.0,
+            "short window shrinks the menu surface to fit: {menu:?}"
+        );
+        assert!(
+            tiny.find("pipeline-filters-scroll-area").is_some(),
+            "clamped menu exposes its scroll area"
+        );
+        let before = keyed_rect(&tiny, "pipeline-status-canceled")[1];
+        let cx = menu[0] + menu[2] * 0.5;
+        let cy = menu[1] + menu[3] * 0.5;
+        tiny.pointer_move(cx, cy);
+        tiny.wheel(cx, cy, -180.0);
+        settle(&mut tiny);
+        let after = keyed_rect(&tiny, "pipeline-status-canceled")[1];
+        assert!(
+            after < before - 4.0,
+            "wheel scrolls the clamped native menu: {before} -> {after}"
         );
     }
 
@@ -46503,13 +46692,13 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         );
         click(&mut admin, "repo-actions-menu-toggle");
         settle(&mut admin);
-        assert!(admin.find("repo-actions-menu-card").is_some());
+        assert!(admin.find("repo-actions-menu").is_some());
         assert_eq!(
             element_info(&admin, "repo-actions-menu-toggle").expanded,
             Some(true)
         );
         press(&mut admin, plain_key(rune::Key::Escape));
-        assert!(admin.find("repo-actions-menu-card").is_none());
+        assert!(admin.find("repo-actions-menu").is_none());
         assert_eq!(
             element_info(&admin, "repo-actions-menu-toggle").expanded,
             Some(false)
@@ -46546,13 +46735,13 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
         let mut runs = render_sized(fixtures::pipelines_overview, (1360.0, 860.0));
         click(&mut runs, "pipeline-run-more-3120");
         settle(&mut runs);
-        assert!(runs.find("pipeline-run-menu-card").is_some());
+        assert!(runs.find("pipeline-run-menu-3120-menu").is_some());
         assert_eq!(
             element_info(&runs, "pipeline-run-more-3120").expanded,
             Some(true)
         );
         press(&mut runs, plain_key(rune::Key::Escape));
-        assert!(runs.find("pipeline-run-menu-card").is_none());
+        assert!(runs.find("pipeline-run-menu-3120-menu").is_none());
         assert_eq!(
             element_info(&runs, "pipeline-run-more-3120").expanded,
             Some(false)

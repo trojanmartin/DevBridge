@@ -3568,22 +3568,26 @@ fn copy_link_action(s: &State, k: &Kit, pr: &PullRequest, compact: bool) -> El {
     };
     let primary = button.build(k).key(key);
     let menu_open = s.pr_copy_link_menu.is_some();
-    let menu = IconButton::new(&icons::CHEVRON_DOWN)
-        .variant(IconButtonVariant::GhostMuted)
-        .control_size(ControlSize::Small)
-        .expanded(menu_open)
-        .label("Copy link options")
-        .help("Copy the plain link or a web link that opens in the browser")
-        .disabled(disabled)
-        .on_press({
-            let pr = pr.clone();
-            move |s: &mut State, tx: &mut rune::Tx| {
-                s.open_pr_copy_link_menu(&pr);
-                tx.focus_when_shown("pr-copy-link-plain", true);
-            }
-        })
-        .build(k)
-        .key("pr-copy-link-menu");
+    let menu = super::overlays::pr_copy_link_trigger(
+        k,
+        menu_open,
+        IconButton::new(&icons::CHEVRON_DOWN)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .expanded(menu_open)
+            .label("Copy link options")
+            .help("Copy the plain link or a web link that opens in the browser")
+            .disabled(disabled)
+            .on_press({
+                let pr = pr.clone();
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.open_pr_copy_link_menu(&pr);
+                    tx.focus_when_shown("pr-copy-link-plain", true);
+                }
+            })
+            .build(k)
+            .key("pr-copy-link-menu"),
+    );
     row()
         .gap(1.0)
         .center_y()

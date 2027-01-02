@@ -688,7 +688,9 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
         "Filters".to_string()
     };
     let filters_open = s.pipeline_filters_open;
-    bar = bar.child(
+    bar = bar.child(super::overlays::pipeline_filters_trigger(
+        k,
+        filters_open,
         Button::new(filter_label)
             .variant(if extra > 0 || filters_open {
                 ButtonVariant::Outline
@@ -710,7 +712,7 @@ fn toolbar(s: &State, k: &Kit, compact: bool, scoped: &[RunRow<'_>]) -> El {
             })
             .build(k)
             .key("pipeline-filters-toggle"),
-    );
+    ));
     if s.pipeline_filter_active() || !s.search.text.trim().is_empty() {
         bar = bar.child(
             text_action(k, "Reset", k.c.text_accent, |s: &mut State| {
@@ -2015,22 +2017,29 @@ fn run_list_row(s: &State, k: &Kit, data: &RunRow<'_>, compact: bool) -> El {
         .as_ref()
         .is_some_and(|menu| menu.id == run.id);
     content = content.child(
-        row().w(more_slot_w).justify_end().center_y().child(
-            IconButton::new(&icons::MORE)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .expanded(run_menu_open)
-                .help("Run actions: open, run again, Azure DevOps, pipeline details or cancel")
-                .label("Run actions")
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    s.open_pipeline_run_menu(&run_for_menu);
-                    tx.focus_when_shown(&first_menu_key, true);
-                })
-                .build(k)
-                .focusable(false)
-                .preserve_focus_on_press(true)
-                .key(format!("pipeline-run-more-{}", run.id)),
-        ),
+        row()
+            .w(more_slot_w)
+            .justify_end()
+            .center_y()
+            .child(super::overlays::pipeline_run_trigger(
+                k,
+                run.id,
+                run_menu_open,
+                IconButton::new(&icons::MORE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .expanded(run_menu_open)
+                    .help("Run actions: open, run again, Azure DevOps, pipeline details or cancel")
+                    .label("Run actions")
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.open_pipeline_run_menu(&run_for_menu);
+                        tx.focus_when_shown(&first_menu_key, true);
+                    })
+                    .build(k)
+                    .focusable(false)
+                    .preserve_focus_on_press(true)
+                    .key(format!("pipeline-run-more-{}", run.id)),
+            )),
     );
     content =
         content
@@ -3096,18 +3105,22 @@ fn definition_pane(s: &State, k: &Kit, data: &PipelineRow<'_>, _compact: bool) -
                 .pipeline_detail_menu
                 .as_ref()
                 .is_some_and(|menu| menu.key() == pipeline.key());
-            IconButton::new(&icons::MORE)
-                .variant(IconButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .expanded(menu_open)
-                .help("Disable, enable, pause or resume this pipeline")
-                .label("Pipeline actions")
-                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                    s.open_pipeline_detail_menu(&menu_pipeline);
-                    tx.focus_when_shown(&first_menu_key, true);
-                })
-                .build(k)
-                .key("pipeline-detail-more")
+            super::overlays::pipeline_detail_trigger(
+                k,
+                menu_open,
+                IconButton::new(&icons::MORE)
+                    .variant(IconButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .expanded(menu_open)
+                    .help("Disable, enable, pause or resume this pipeline")
+                    .label("Pipeline actions")
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.open_pipeline_detail_menu(&menu_pipeline);
+                        tx.focus_when_shown(&first_menu_key, true);
+                    })
+                    .build(k)
+                    .key("pipeline-detail-more"),
+            )
         })
         .child(
             IconButton::new(&icons::EXTERNAL)
