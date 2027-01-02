@@ -947,6 +947,20 @@ mod tests {
                     .collect()
             })
     }
+    /// States on a text input's inner editor node (`input`), which carries invalid/read-only.
+    fn a11y_editor_states(v: &rune::rune_json::Value, key: &str) -> Vec<String> {
+        let Some(outer) = a11y_find(v, key) else {
+            return Vec::new();
+        };
+        a11y_find(outer, "input")
+            .and_then(|node| node["states"].as_array())
+            .map_or_else(Vec::new, |states| {
+                states
+                    .iter()
+                    .filter_map(|state| state.as_str().map(str::to_owned))
+                    .collect()
+            })
+    }
     /// The presented row keys in visual tree order, without relying on layout rects (which can
     /// retain positions for keyed nodes across a grouping change).
     fn a11y_keys_with_prefix(v: &rune::rune_json::Value, prefix: &str, out: &mut Vec<String>) {
@@ -52406,5 +52420,463 @@ Fixes PROJ-41851 and #31915. Unknown PROJ-99999 stays plain.\n"
                 assert!(issues.is_empty(), "small targets at {size:?}: {issues:#?}");
             }
         }
+    }
+    #[test]
+    fn combobox_invalid_read_only_and_chip_tab_stops_keep_form_accessibility() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut runtime = render_sized(fixtures::pr_create, size);
+            let source = "pr-create-source-value-trigger";
+            let target = "pr-create-target-value-trigger";
+            let reviewer = "pr-create-reviewer-value-trigger";
+            assert!(
+                !a11y_states(&runtime.accessibility_json(), source)
+                    .iter()
+                    .any(|state| state == "invalid"),
+                "a clean source combobox is not invalid at {size:?}"
+            );
+
+            runtime.update(|state, _| {
+                state.pr_create.as_mut().expect("form").source = rune::TextEdit::default();
+                state.submit_pr_create();
+            });
+            settle(&mut runtime);
+            assert!(
+                a11y_states(&runtime.accessibility_json(), source)
+                    .iter()
+                    .any(|state| state == "invalid"),
+                "the source combobox announces its validation error at {size:?}"
+            );
+            assert!(
+                !a11y_states(&runtime.accessibility_json(), target)
+                    .iter()
+                    .any(|state| state == "invalid"),
+                "the valid target stays unflagged at {size:?}"
+            );
+            assert!(has_text(&runtime, "Choose a source branch."), "{size:?}");
+            assert!(runtime.find("pr-create-error").is_some(), "{size:?}");
+
+            runtime.update(|state, _| {
+                let form = state.pr_create.as_mut().expect("form");
+                form.source = rune::TextEdit::new("main");
+                state.submit_pr_create();
+            });
+            settle(&mut runtime);
+            for key in [source, target] {
+                assert!(
+                    a11y_states(&runtime.accessibility_json(), key)
+                        .iter()
+                        .any(|state| state == "invalid"),
+                    "both branch comboboxes are invalid for an identical pair at {size:?}: {key}"
+                );
+            }
+            assert!(has_text(
+                &runtime,
+                "The source and target branches must be different."
+            ));
+
+            let reviewers = vec![
+                crate::model::IdentityRef {
+                    id: "identity-alex".into(),
+                    display_name: "Alex Morgan".into(),
+                    unique_name: "alex@contoso.com".into(),
+                },
+                crate::model::IdentityRef {
+                    id: "identity-sam".into(),
+                    display_name: "Sam Lee".into(),
+                    unique_name: "sam@contoso.com".into(),
+                },
+            ];
+            runtime.update(|state, _| {
+                let form = state.pr_create.as_mut().expect("form");
+                form.error = None;
+                form.source = rune::TextEdit::new("feature/proj-41851-catalog");
+                form.reviewers = reviewers;
+                form.busy = true;
+            });
+            settle(&mut runtime);
+            for key in [source, target, reviewer] {
+                let states = a11y_states(&runtime.accessibility_json(), key);
+                assert!(
+                    states.iter().any(|state| state == "read-only"),
+                    "{key} is readable while busy at {size:?}: {states:?}"
+                );
+                assert!(
+                    !states.iter().any(|state| state == "disabled"),
+                    "{key} is not disabled while busy at {size:?}: {states:?}"
+                );
+            }
+            assert!(
+                runtime
+                    .find("pr-create-reviewer-chip-remove-identity-alex")
+                    .is_none(),
+                "busy read-only chips hide their remove controls at {size:?}"
+            );
+            assert!(
+                runtime
+                    .find("pr-create-reviewer-chip-identity-alex")
+                    .is_some()
+            );
+            click_trigger(&mut runtime, source);
+            click_trigger(&mut runtime, reviewer);
+            settle(&mut runtime);
+            let form = runtime.state.pr_create.as_ref().expect("form");
+            assert!(
+                !form.source_picker.is_open() && !form.reviewer_picker.is_open(),
+                "read-only busy comboboxes never open at {size:?}"
+            );
+
+            runtime.update(|state, _| {
+                state.pr_create.as_mut().expect("form").busy = false;
+            });
+            settle(&mut runtime);
+            assert!(
+                runtime
+                    .find("pr-create-reviewer-chip-remove-identity-alex")
+                    .is_some(),
+                "editable chips keep their remove controls at {size:?}"
+            );
+            runtime.update(|_, tx| tx.focus(reviewer, true));
+            for _ in 0..3 {
+                runtime.frame(1.0 / 60.0);
+            }
+            press(&mut runtime, plain_key(rune::Key::Tab));
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-create-reviewer-chip-identity-alex"),
+                "Tab enters the reviewer chips at {size:?}"
+            );
+            press(&mut runtime, plain_key(rune::Key::Tab));
+            assert_eq!(
+                runtime.presented_focus_key(),
+                Some("pr-create-reviewer-chip-identity-sam"),
+                "Tab reaches each reviewer chip at {size:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trigger_and_commit_fields_mark_invalid_with_visible_errors() {
+        let mut trigger = render_sized(fixtures::trigger, (1040.0, 680.0));
+        assert!(
+            !a11y_editor_states(&trigger.accessibility_json(), "trigger-branch")
+                .iter()
+                .any(|state| state == "invalid")
+        );
+        trigger.update(|state, _| state.submit_trigger());
+        trigger.frame(0.0);
+        assert!(
+            a11y_editor_states(&trigger.accessibility_json(), "trigger-branch")
+                .iter()
+                .any(|state| state == "invalid"),
+            "the empty branch marks the branch field invalid"
+        );
+        assert!(has_text(&trigger, "Choose a branch."));
+
+        trigger.update(|state, _| {
+            let form = state.trigger.as_mut().expect("trigger");
+            form.branch = rune::TextEdit::new("main");
+            form.parameters = rune::TextEdit::new("not-a-pair");
+            state.submit_trigger();
+        });
+        trigger.frame(0.0);
+        assert!(
+            !a11y_editor_states(&trigger.accessibility_json(), "trigger-branch")
+                .iter()
+                .any(|state| state == "invalid"),
+            "fixing the branch clears its invalid state"
+        );
+        assert!(
+            a11y_editor_states(&trigger.accessibility_json(), "trigger-manual-parameters")
+                .iter()
+                .any(|state| state == "invalid"),
+            "manual parameters with a bad line are invalid"
+        );
+        assert!(has_text_containing(
+            &trigger,
+            "Runtime parameters need name=value"
+        ));
+
+        let mut commit = render_sized(fixtures::repo_file_commit, (1040.0, 680.0));
+        let branch_picker = "repo-commit-branch-picker-value-trigger";
+        assert!(
+            !a11y_states(&commit.accessibility_json(), branch_picker)
+                .iter()
+                .any(|state| state == "invalid")
+        );
+        commit.update(|state, _| {
+            state.repo_file_commit.as_mut().expect("commit").mode =
+                state::RepoFileCommitMode::Direct;
+            state.submit_repo_file_commit_form();
+        });
+        commit.frame(0.0);
+        assert!(
+            commit
+                .state
+                .repo_file_commit
+                .as_ref()
+                .expect("commit")
+                .branch_error
+                .is_some()
+        );
+        assert!(
+            a11y_states(&commit.accessibility_json(), branch_picker)
+                .iter()
+                .any(|state| state == "invalid"),
+            "an unavailable direct commit marks the branch picker invalid"
+        );
+        assert!(has_text_containing(
+            &commit,
+            "Direct commits are not available for this branch"
+        ));
+
+        commit.update(|state, _| {
+            let form = state.repo_file_commit.as_mut().expect("commit");
+            form.mode = state::RepoFileCommitMode::NewBranch;
+            form.branch_name = rune::TextEdit::new("bad..name");
+            state.submit_repo_file_commit_form();
+        });
+        commit.frame(0.0);
+        assert!(
+            a11y_editor_states(&commit.accessibility_json(), "repo-commit-branch-name")
+                .iter()
+                .any(|state| state == "invalid"),
+            "an invalid branch name marks the name field invalid"
+        );
+        assert!(has_text_containing(&commit, "two dots"));
+
+        commit.update(|state, _| {
+            let form = state.repo_file_commit.as_mut().expect("commit");
+            form.branch_name = rune::TextEdit::new("edit/startup");
+            form.message = rune::TextEdit::new("   ");
+            state.submit_repo_file_commit_form();
+        });
+        commit.frame(0.0);
+        assert!(
+            a11y_editor_states(&commit.accessibility_json(), "repo-commit-message")
+                .iter()
+                .any(|state| state == "invalid"),
+            "an empty commit message marks the message field invalid"
+        );
+        assert!(has_text_containing(&commit, "Enter a commit message."));
+    }
+
+    #[test]
+    fn native_confirmations_keep_keys_focus_and_destructive_defaults() {
+        for size in [(1360.0, 860.0), (1040.0, 680.0)] {
+            let mut remove = render_sized(fixtures::remove_org, size);
+            assert_eq!(
+                element_role(&remove, "remove-org-modal"),
+                Some("alertdialog")
+            );
+            assert_eq!(
+                element_label(&remove, "remove-org-modal").as_deref(),
+                Some("Remove contoso?")
+            );
+            let close = element_info(&remove, "close");
+            assert_eq!(close.role, "button");
+            assert_eq!(close.label.as_deref(), Some("Close"));
+            assert!(close.focusable);
+            assert!((close.rect[2] - 28.0).abs() <= 0.5 && (close.rect[3] - 28.0).abs() <= 0.5);
+            assert_eq!(remove.presented_focus_key(), Some("close"));
+            assert!(remove.find("confirm-remove-org").is_some());
+            click_at(&mut remove, (8.0, 8.0));
+            assert!(
+                remove.state.confirm_remove_org.is_some(),
+                "destructive confirmation ignores backdrop clicks at {size:?}"
+            );
+            assert!(remove.find("remove-org-modal").is_some());
+            press(&mut remove, plain_key(rune::Key::Escape));
+            for _ in 0..3 {
+                remove.frame(1.0 / 60.0);
+            }
+            assert!(remove.state.confirm_remove_org.is_none(), "{size:?}");
+            assert!(remove.find("org-modal").is_some(), "{size:?}");
+            assert_eq!(
+                remove.presented_focus_key(),
+                Some("remove-org"),
+                "cancel returns focus to the remove trigger at {size:?}"
+            );
+
+            let mut queue = render_sized(fixtures::pipelines_detail, size);
+            let pipeline = queue
+                .state
+                .all_pipelines()
+                .into_iter()
+                .find(|pipeline| pipeline.id == 101)
+                .cloned()
+                .expect("fixture pipeline");
+            queue.update(|state, _| {
+                state.request_pipeline_queue_status(
+                    &pipeline,
+                    crate::model::PipelineQueueStatus::Disabled,
+                );
+            });
+            queue.frame(0.0);
+            assert_eq!(
+                element_role(&queue, "pipeline-queue-modal"),
+                Some("alertdialog")
+            );
+            click_at(&mut queue, (8.0, 8.0));
+            assert!(
+                queue.state.pipeline_queue_confirm.is_some(),
+                "disabling a pipeline ignores backdrop clicks at {size:?}"
+            );
+            queue.update(|state, _| state.pipeline_queue_busy = true);
+            queue.frame(0.0);
+            press(&mut queue, plain_key(rune::Key::Escape));
+            assert!(
+                queue.state.pipeline_queue_confirm.is_some(),
+                "busy queue confirmation ignores Escape at {size:?}"
+            );
+            queue.update(|state, _| state.pipeline_queue_busy = false);
+            queue.frame(0.0);
+            press(&mut queue, plain_key(rune::Key::Escape));
+            for _ in 0..3 {
+                queue.frame(1.0 / 60.0);
+            }
+            assert!(queue.state.pipeline_queue_confirm.is_none(), "{size:?}");
+            assert_eq!(
+                queue.presented_focus_key(),
+                Some("pipeline-detail-more"),
+                "cancel returns focus to the pipeline actions trigger at {size:?}"
+            );
+
+            queue.update(|state, _| {
+                state.request_pipeline_queue_status(
+                    &pipeline,
+                    crate::model::PipelineQueueStatus::Enabled,
+                );
+            });
+            queue.frame(0.0);
+            assert_eq!(
+                element_role(&queue, "pipeline-queue-modal"),
+                Some("dialog"),
+                "non-destructive queue confirmations keep the dialog role at {size:?}"
+            );
+            click_at(&mut queue, (8.0, 8.0));
+            assert!(
+                queue.state.pipeline_queue_confirm.is_none(),
+                "non-destructive confirmations still dismiss on backdrop click at {size:?}"
+            );
+
+            let mut delete = render_sized(fixtures::repo_delete_branch, size);
+            assert_eq!(
+                element_role(&delete, "repo-delete-sheet"),
+                Some("alertdialog")
+            );
+            assert_eq!(
+                element_label(&delete, "repo-delete-sheet").as_deref(),
+                Some("Delete branch")
+            );
+            assert!(delete.find("repo-delete-close").is_some());
+            click_at(&mut delete, (8.0, 8.0));
+            assert!(
+                delete.state.repo_delete_form.is_some(),
+                "deleting a branch ignores backdrop clicks at {size:?}"
+            );
+            press(&mut delete, plain_key(rune::Key::Escape));
+            assert!(delete.state.repo_delete_form.is_none(), "{size:?}");
+        }
+    }
+
+    #[test]
+    fn native_confirmation_alerts_cover_cancel_reject_and_approval() {
+        let mut cancel = render(fixtures::pipelines_live);
+        click(&mut cancel, "run-cancel");
+        assert_eq!(element_role(&cancel, "cancel-modal"), Some("alertdialog"));
+        assert!(cancel.find("cancel-modal-layer").is_some());
+        click_at(&mut cancel, (8.0, 8.0));
+        assert!(cancel.state.confirm_cancel.is_some());
+        press(&mut cancel, plain_key(rune::Key::Escape));
+        assert!(cancel.state.confirm_cancel.is_none());
+
+        let mut reject = render(fixtures::pull_requests);
+        click(&mut reject, "pr-reject");
+        assert_eq!(
+            element_role(&reject, "reject-pr-modal"),
+            Some("alertdialog")
+        );
+        assert!(reject.find("confirm-reject-pr").is_some());
+        click_at(&mut reject, (8.0, 8.0));
+        assert!(reject.state.confirm_reject.is_some());
+        press(&mut reject, plain_key(rune::Key::Escape));
+        assert!(reject.state.confirm_reject.is_none());
+
+        let mut approve = render_sized(fixtures::pipelines_approval_confirm, (1040.0, 680.0));
+        assert_eq!(element_role(&approve, "run-approval-modal"), Some("dialog"));
+        click_at(&mut approve, (8.0, 8.0));
+        assert!(approve.state.confirm_run_approval.is_none());
+
+        let mut reject_approval =
+            render_sized(fixtures::pipelines_approval_confirm, (1040.0, 680.0));
+        reject_approval.update(|state, _| {
+            state
+                .confirm_run_approval
+                .as_mut()
+                .expect("approval modal")
+                .decision = crate::model::ApprovalDecision::Reject;
+        });
+        reject_approval.frame(0.0);
+        assert_eq!(
+            element_role(&reject_approval, "run-approval-modal"),
+            Some("alertdialog")
+        );
+        click_at(&mut reject_approval, (8.0, 8.0));
+        assert!(
+            reject_approval.state.confirm_run_approval.is_some(),
+            "rejecting an approval ignores backdrop clicks"
+        );
+        press(&mut reject_approval, plain_key(rune::Key::Escape));
+        assert!(reject_approval.state.confirm_run_approval.is_none());
+    }
+
+    #[test]
+    fn native_dialog_scrollable_body_pins_footer_and_reveals_clear_of_fade() {
+        let mut state = State::init();
+        fixtures::pipelines_approval_confirm(&mut state);
+        state
+            .confirm_run_approval
+            .as_mut()
+            .expect("approval modal")
+            .instructions = (0..40)
+            .map(|index| {
+                format!("Step {index}: verify the deployment checklist and smoke test evidence.")
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut runtime = render_state(state, (1040.0, 680.0));
+        runtime.on_key = Some(ui::on_key);
+        runtime.frame(0.0);
+        let modal = keyed_rect(&runtime, "run-approval-modal");
+        assert!(
+            modal[1] >= 15.0 && modal[1] + modal[3] <= 680.0 - 15.0 + 0.5,
+            "the tall native dialog stays inside the window: {modal:?}"
+        );
+        let body = runtime
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("body") && !element.exiting)
+            .expect("native scroll body");
+        assert!(
+            body.scroll_axes[1],
+            "the native dialog body scrolls vertically"
+        );
+        let confirm_before = keyed_rect(&runtime, "run-approval-confirm");
+        runtime.update(|_, tx| tx.scroll_into_view("run-approval-comment"));
+        for _ in 0..15 {
+            runtime.frame(1.0 / 60.0);
+        }
+        let confirm_after = keyed_rect(&runtime, "run-approval-confirm");
+        assert!(
+            (confirm_after[1] - confirm_before[1]).abs() <= 0.5,
+            "the pinned footer stays fixed while the body scrolls: {confirm_before:?} vs {confirm_after:?}"
+        );
+        let comment = keyed_rect(&runtime, "run-approval-comment");
+        let body_bottom = body.rect[1] + body.rect[3];
+        let gap = body_bottom - (comment[1] + comment[3]);
+        assert!(
+            (gap - 12.0).abs() <= 1.5,
+            "revealing the comment stops clear of the 12pt body edge fade: gap {gap} body {body:?} comment {comment:?}"
+        );
     }
 }

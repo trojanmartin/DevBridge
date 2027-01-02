@@ -2,9 +2,9 @@
 
 use rune::{ClipboardContent, Color, El, ScrollSpec, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize, Field,
-    IconButton, IconButtonVariant, Kit, Placement, RadioItem, RadioSurface, ScrollBar, Spinner,
-    TextArea, TextInput, popover,
+    Button, ButtonVariant, Checkbox, Combobox, ComboboxOption, ComboboxState, ControlSize, Dialog,
+    DialogMetrics, Field, IconButton, IconButtonVariant, Kit, Placement, RadioItem, RadioSurface,
+    ScrollBar, Spinner, TextArea, TextInput, popover,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -67,27 +67,27 @@ pub fn collect(
         out.push(trigger_modal(s, k));
     }
     if s.confirm_cancel.is_some() {
-        out.push(cancel_modal(s, k));
+        out.extend(cancel_modal(s, k));
     }
     if s.pipeline_queue_confirm.is_some() {
-        out.push(pipeline_queue_modal(s, k));
+        out.extend(pipeline_queue_modal(s, k));
     }
     if s.confirm_run_approval.is_some() {
-        out.push(run_approval_modal(s, k));
+        out.extend(run_approval_modal(s, k));
     }
     if s.confirm_remove_org.is_some() {
-        out.push(remove_org_modal(s, k));
+        out.extend(remove_org_modal(s, k));
     } else if s.org_form.open && s.screen != Screen::Setup {
         out.push(org_modal(s, k));
     }
     if s.confirm_reject.is_some() {
-        out.push(reject_pr_modal(s, k));
+        out.extend(reject_pr_modal(s, k));
     }
     if s.merge_form.is_some() {
-        out.push(complete_pr_modal(s, k));
+        out.extend(complete_pr_modal(s, k));
     }
     if s.pr_action.is_some() {
-        out.push(pr_action_modal(s, k, popover_layers));
+        out.extend(pr_action_modal(s, k, popover_layers));
     }
     if s.pr_create.is_some() {
         out.push(pr_create_modal(s, k, popover_layers));
@@ -96,7 +96,7 @@ pub fn collect(
         out.push(repo_create_sheet(s, k, popover_layers));
     }
     if s.repo_delete_form.is_some() {
-        out.push(repo_delete_sheet(s, k));
+        out.extend(repo_delete_sheet(s, k));
     }
     if s.repo_file_commit.is_some() {
         out.push(repo_file_commit_sheet(s, k, popover_layers));
@@ -261,6 +261,46 @@ pub(super) fn modal_frame<S: 'static>(
                 .modal(true, dismiss)
                 .child(content),
         )
+}
+
+/// The app's dialog metrics and overlay elevation for native [`Dialog`] panels, matching the
+/// shared modal frame: 10 pt corners, 20 pt padding, a strong 1 pt edge, the legacy 18/50 shadow
+/// and the same 0.52 black scrim.
+fn dialog_kit(k: &Kit) -> Kit {
+    let mut kit = k.clone();
+    kit.c.scrim = Color::BLACK.alpha(0.52);
+    kit.elevation.overlay = vec![rune::Shadow {
+        y: 18.0,
+        blur: 50.0,
+        color: Color::BLACK.alpha(0.4),
+        ..Default::default()
+    }];
+    kit.metrics.dialog = Some(DialogMetrics {
+        radius: k.radius.xl,
+        padding: 20.0,
+        title: Some(subpage(k)),
+        fill: Some(k.c.layer_01),
+        border_width: 1.0,
+        border_color: Some(k.c.border_strong),
+        close_button_size: Some(ControlSize::Large),
+    });
+    kit
+}
+
+fn native_dialog_elements(k: &Kit, dialog: Dialog) -> Vec<El> {
+    let mut elements = Vec::new();
+    dialog.build(&dialog_kit(k), &mut elements);
+    elements
+}
+
+/// Keeps a historical outer overlay key on the native dialog layer without adding another modal
+/// surface or scrim.
+fn wrap_dialog_root(root_key: &str, elements: Vec<El>) -> Vec<El> {
+    let mut root = el().key(root_key).absolute(0.0, 0.0).w_full().h_full();
+    for element in elements {
+        root = root.child(element);
+    }
+    vec![root]
 }
 
 /// A right-side sheet on the same dimmed backdrop as [`modal_frame`]. The panel owns the
@@ -738,6 +778,11 @@ fn trigger_parameters(s: &State, k: &Kit, form: &TriggerForm) -> El {
                     .description(manual_help)
                     .placeholder("name=value")
                     .width(None)
+                    .invalid(
+                        form.error
+                            .as_deref()
+                            .is_some_and(|error| error.starts_with("Runtime parameters need")),
+                    )
                     .rows(if form.parameter_fields.is_empty() {
                         3
                     } else {
@@ -870,8 +915,10 @@ fn trigger_modal(s: &State, k: &Kit) -> El {
                     .label("Branch")
                     .placeholder("main")
                     .width(None)
+                    .invalid(form.error.as_deref() == Some("Choose a branch."))
                     .on_edit(|s: &mut State| &mut s.trigger.as_mut().expect("open").branch)
-                    .build(k),
+                    .build(k)
+                    .key("trigger-branch"),
             )
             .build(k),
     );
@@ -915,32 +962,27 @@ fn trigger_modal(s: &State, k: &Kit) -> El {
     })
 }
 
-fn cancel_modal(s: &State, k: &Kit) -> El {
+fn cancel_modal(s: &State, k: &Kit) -> Vec<El> {
     let Some(run) = &s.confirm_cancel else {
-        return el();
+        return Vec::new();
     };
-    let content = col()
+    let body = col()
         .w_full()
         .gap(6.0)
-        .child(modal_header(
-            k,
-            "Cancel this run?",
-            "",
-            "cancel-modal-close",
-            |s: &mut State| s.confirm_cancel = None,
-        ))
         .child(
             text(format!(
                 "{} in {} (#{})",
                 run.pipeline_name, run.project, run.build_number
             ))
             .font(k.ty.ui)
-            .color(k.c.text_muted),
+            .color(k.c.text_muted)
+            .wrap(),
         )
         .child(
             text("Running jobs and stages will be stopped. This cannot be undone.")
                 .font(k.ty.ui)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap(),
         )
         .child(
             row()
@@ -960,14 +1002,22 @@ fn cancel_modal(s: &State, k: &Kit) -> El {
                         .build(k),
                 ),
         );
-    modal_frame(k, "cancel-modal", 440.0, content, |s: &mut State| {
-        s.confirm_cancel = None
-    })
+    let dialog = Dialog::alert("cancel-modal", "Cancel this run?")
+        .open(true)
+        .content_key("cancel-modal")
+        .width(440.0)
+        .fit()
+        .body_padded(true)
+        .close_label("Close")
+        .close_variant(IconButtonVariant::GhostMuted)
+        .on_close(|s: &mut State| s.confirm_cancel = None)
+        .child(body);
+    native_dialog_elements(k, dialog)
 }
 
-fn pipeline_queue_modal(s: &State, k: &Kit) -> El {
+fn pipeline_queue_modal(s: &State, k: &Kit) -> Vec<El> {
     let Some((key, status)) = &s.pipeline_queue_confirm else {
-        return el();
+        return Vec::new();
     };
     let pipeline = s
         .all_pipelines()
@@ -1010,13 +1060,6 @@ fn pipeline_queue_modal(s: &State, k: &Kit) -> El {
     let content = col()
         .w_full()
         .gap(6.0)
-        .child(modal_header(
-            k,
-            &title,
-            "",
-            "pipeline-queue-modal-close",
-            |s: &mut State| s.cancel_pipeline_queue_status(),
-        ))
         .child(text(body).font(k.ty.ui).color(k.c.text_muted).wrap())
         .child(
             row()
@@ -1044,39 +1087,40 @@ fn pipeline_queue_modal(s: &State, k: &Kit) -> El {
                         .key("pipeline-queue-cancel"),
                 ),
         );
-    modal_frame(
-        k,
-        "pipeline-queue-modal",
-        440.0,
-        content,
-        |s: &mut State| s.cancel_pipeline_queue_status(),
-    )
+    let dialog = if danger {
+        Dialog::alert("pipeline-queue-modal", title)
+    } else {
+        Dialog::new("pipeline-queue-modal", title)
+    };
+    let dialog = dialog
+        .open(true)
+        .content_key("pipeline-queue-modal")
+        .width(440.0)
+        .fit()
+        .body_padded(true)
+        .close_disabled(busy)
+        .focus_return("pipeline-detail-more")
+        .close_label("Close")
+        .close_variant(IconButtonVariant::GhostMuted)
+        .on_close(|s: &mut State| s.cancel_pipeline_queue_status())
+        .child(content);
+    native_dialog_elements(k, dialog)
 }
 
-fn run_approval_modal(s: &State, k: &Kit) -> El {
+fn run_approval_modal(s: &State, k: &Kit) -> Vec<El> {
     let Some(modal) = &s.confirm_run_approval else {
-        return el();
+        return Vec::new();
     };
     let decision = modal.decision;
     let busy = modal.busy;
     let danger = decision == crate::model::ApprovalDecision::Reject;
     let title = decision.modal_title(&modal.approval_label);
-    let mut content = col()
-        .w_full()
-        .gap(8.0)
-        .child(modal_header(
-            k,
-            &title,
-            "",
-            "run-approval-modal-close",
-            |s: &mut State| s.cancel_run_approval(),
-        ))
-        .child(
-            text(modal.run_label.clone())
-                .font(k.ty.ui)
-                .color(k.c.text_muted)
-                .wrap_anywhere(),
-        );
+    let mut content = col().w_full().gap(8.0).child(
+        text(modal.run_label.clone())
+            .font(k.ty.ui)
+            .color(k.c.text_muted)
+            .wrap_anywhere(),
+    );
     if !modal.approvers.is_empty() {
         content = content.child(
             text(format!("Assigned to {}", modal.approvers.join(", ")))
@@ -1124,57 +1168,65 @@ fn run_approval_modal(s: &State, k: &Kit) -> El {
             "run-approval-error",
         ));
     }
-    content = content.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .pt(4.0)
-            .child(
-                Button::new(if busy {
-                    decision.busy_label()
-                } else {
-                    decision.row_label()
-                })
-                .variant(if danger {
-                    ButtonVariant::Danger
-                } else {
-                    ButtonVariant::Submit
-                })
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new(if busy {
+                decision.busy_label()
+            } else {
+                decision.row_label()
+            })
+            .variant(if danger {
+                ButtonVariant::Danger
+            } else {
+                ButtonVariant::Submit
+            })
+            .disabled(busy)
+            .on_press(|s: &mut State| s.submit_run_approval())
+            .build(k)
+            .key("run-approval-confirm"),
+        )
+        .child(
+            Button::new("Cancel")
+                .variant(ButtonVariant::GhostMuted)
                 .disabled(busy)
-                .on_press(|s: &mut State| s.submit_run_approval())
+                .on_press(|s: &mut State| s.cancel_run_approval())
                 .build(k)
-                .key("run-approval-confirm"),
-            )
-            .child(
-                Button::new("Cancel")
-                    .variant(ButtonVariant::GhostMuted)
-                    .disabled(busy)
-                    .on_press(|s: &mut State| s.cancel_run_approval())
-                    .build(k)
-                    .key("run-approval-cancel"),
-            ),
-    );
-    modal_frame(k, "run-approval-modal", 480.0, content, |s: &mut State| {
-        s.cancel_run_approval()
-    })
+                .key("run-approval-cancel"),
+        );
+    let dialog = if danger {
+        Dialog::alert("run-approval-modal", title)
+    } else {
+        Dialog::new("run-approval-modal", title)
+    };
+    let dialog = dialog
+        .open(true)
+        .content_key("run-approval-modal")
+        .width(480.0)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .body_scroll_edge_fade(12.0)
+        .close_disabled(busy)
+        .close_label("Close")
+        .close_variant(IconButtonVariant::GhostMuted)
+        .on_close(|s: &mut State| s.cancel_run_approval())
+        .child(content)
+        .footer(actions);
+    native_dialog_elements(k, dialog)
 }
 
-fn remove_org_modal(s: &State, k: &Kit) -> El {
+fn remove_org_modal(s: &State, k: &Kit) -> Vec<El> {
     let Some(org) = &s.confirm_remove_org else {
-        return el();
+        return Vec::new();
     };
     let title = format!("Remove {}?", org.name);
     let content = col()
         .w_full()
         .gap(6.0)
         .key("remove-org-modal-body")
-        .child(modal_header(
-            k,
-            &title,
-            "",
-            "remove-org-modal-close",
-            |s: &mut State| s.confirm_remove_org = None,
-        ))
         .child(
             text("This removes its projects, pins, recents and cached data from this app. Azure DevOps is not changed.")
                 .font(k.ty.ui)
@@ -1201,9 +1253,18 @@ fn remove_org_modal(s: &State, k: &Kit) -> El {
                         .build(k),
                 ),
         );
-    modal_frame(k, "remove-org-modal", 460.0, content, |s: &mut State| {
-        s.confirm_remove_org = None
-    })
+    let dialog = Dialog::alert("remove-org-modal", title)
+        .open(true)
+        .content_key("remove-org-modal")
+        .width(460.0)
+        .fit()
+        .body_padded(true)
+        .focus_return("remove-org")
+        .close_label("Close")
+        .close_variant(IconButtonVariant::GhostMuted)
+        .on_close(|s: &mut State| s.confirm_remove_org = None)
+        .child(content);
+    native_dialog_elements(k, dialog)
 }
 
 /// The row `⋯` menu keeps only the management and app-local actions that do not fit in the
@@ -3622,9 +3683,9 @@ fn pr_action_writes(k: &Kit, jira: bool) -> El {
     .color(k.c.text_faint)
 }
 
-fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
+fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> Vec<El> {
     let Some(action) = &s.pr_action else {
-        return el();
+        return Vec::new();
     };
     let pr = &action.pr;
     let busy = action.busy;
@@ -3661,9 +3722,6 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             ("Change target branch", "", "Change target branch", false)
         }
     };
-    let header = modal_header(k, title, subtitle, "pr-action-close", |s: &mut State| {
-        s.cancel_pr_action()
-    });
     let mut content = col().w_full().gap(10.0);
     let auto_protected = s.source_branch_must_keep(pr);
     if !matches!(action.kind, PrActionKind::AutoComplete { .. }) {
@@ -3885,7 +3943,7 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                     .empty_message("No cached branch matches")
                     .width(300.0)
                     .max_height(220.0)
-                    .disabled(busy)
+                    .read_only(busy)
                     .on_choose(|s: &mut State, branch: &str, _| {
                         s.set_change_target_branch(branch);
                     })
@@ -4033,19 +4091,22 @@ fn pr_action_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         )
         .child(el().grow(1.0))
         .child(pr_action_writes(k, wants_jira));
-    let body = content
-        .max_h(modal_body_max_height(500.0))
-        .scroll(ScrollSpec::default())
-        .scroll_edge_fade(12.0);
-    let content = col()
-        .w_full()
-        .gap(12.0)
-        .child(header)
-        .child(body)
-        .child(actions);
-    modal_frame(k, "pr-action-modal", 560.0, content, |s: &mut State| {
-        s.cancel_pr_action()
-    })
+    let dialog = Dialog::new("pr-action-modal", title)
+        .open(true)
+        .content_key("pr-action-modal")
+        .description(subtitle)
+        .width(560.0)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .body_scroll_edge_fade(12.0)
+        .close_disabled(busy)
+        .close_label("Close")
+        .close_variant(IconButtonVariant::GhostMuted)
+        .on_close(|s: &mut State| s.cancel_pr_action())
+        .child(content)
+        .footer(actions);
+    native_dialog_elements(k, dialog)
 }
 
 #[derive(Clone, Copy)]
@@ -4094,12 +4155,20 @@ fn pr_create_branch_field(
     } else {
         form.target_manual
     };
+    let invalid = match form.error.as_deref() {
+        Some("Choose a source branch.") => source,
+        Some("Choose a target branch.") => !source,
+        Some("The source and target branches must be different.") => true,
+        Some(error) if error.starts_with("A branch name is limited") => true,
+        _ => false,
+    };
 
     let typed_input = |manual_key: &'static str| {
         TextInput::new(value)
             .label(label)
             .placeholder(if source { "feature/my-change" } else { "main" })
             .width(None)
+            .invalid(invalid)
             .disabled(busy)
             .on_edit(move |s: &mut State| {
                 let form = s.pr_create.as_mut().expect("create form");
@@ -4195,7 +4264,8 @@ fn pr_create_branch_field(
         .empty_message("No cached branch matches")
         .width(250.0)
         .max_height(220.0)
-        .disabled(busy)
+        .invalid(invalid)
+        .read_only(busy)
         .on_choose(move |s: &mut State, branch: &str, _| {
             s.set_pr_create_branch(source, branch);
         })
@@ -4319,7 +4389,8 @@ fn pr_create_reviewers_field(
     .selected_labels(labels)
     .fill()
     .max_height(200.0)
-    .disabled(busy)
+    .read_only(busy)
+    .chip_tab_stops(true)
     .on_search_change(|s: &mut State, query: &str, _: &mut rune::Tx| {
         s.search_pr_create_reviewers_query(query);
     })
@@ -4447,6 +4518,15 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                 .min_w(0.0),
         );
 
+    let title_invalid = matches!(
+        form.error.as_deref(),
+        Some("Add a pull-request title.")
+            | Some("The pull-request title is limited to 4,000 characters.")
+    );
+    let description_invalid = matches!(
+        form.error.as_deref(),
+        Some("The pull-request description is limited to 100,000 characters.")
+    );
     let mut fields = col().w_full().gap(12.0).child(branch_row).child(
         Field::new()
             .label("Title")
@@ -4455,6 +4535,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                     .label("Pull request title")
                     .placeholder("Summarize the change")
                     .width(None)
+                    .invalid(title_invalid)
                     .disabled(busy)
                     .on_edit(|s: &mut State| &mut s.pr_create.as_mut().expect("create form").title)
                     .build(k)
@@ -4472,6 +4553,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
                     .rows(5)
                     .max_height(150.0)
                     .width(None)
+                    .invalid(description_invalid)
                     .disabled(busy)
                     .on_edit(|s: &mut State| {
                         let form = s.pr_create.as_mut().expect("create form");
@@ -4509,6 +4591,7 @@ fn pr_create_modal(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         .max_h(modal_body_max_height(470.0))
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(12.0)
+        .scroll_margin(12.0)
         .key("pr-create-fields");
     content = content.child(fields);
 
@@ -4648,7 +4731,7 @@ fn repo_create_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
         .empty_message("No cached ref matches")
         .width(240.0)
         .max_height(220.0)
-        .disabled(busy)
+        .read_only(busy)
         .on_choose(|s: &mut State, value: &str, _| s.set_repo_create_source(value))
         .build(k, popover_layers);
         source_field = source_field.child(Field::new().label("Source ref").control(combo).build(k));
@@ -4678,6 +4761,7 @@ fn repo_create_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> El {
             .min_h(0.0)
             .scroll(ScrollSpec::default())
             .scroll_edge_fade(12.0)
+            .scroll_margin(12.0)
             .child(fields),
     );
     let actions = row()
@@ -4772,7 +4856,8 @@ fn repo_file_commit_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> E
     .empty_message("No branch choice matches")
     .width(320.0)
     .max_height(220.0)
-    .disabled(busy)
+    .invalid(form.branch_error.is_some())
+    .read_only(busy)
     .on_choose(|s: &mut State, value: &str, _| s.set_repo_file_commit_mode(value))
     .build(k, popover_layers);
     let mut fields = col().w_full().gap(12.0).child(
@@ -4788,6 +4873,7 @@ fn repo_file_commit_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> E
             .label("Branch name")
             .placeholder("edit/readme")
             .width(None)
+            .invalid(form.branch_name_error.is_some())
             .disabled(busy)
             .on_edit(|s: &mut State| {
                 &mut s
@@ -4817,6 +4903,7 @@ fn repo_file_commit_sheet(s: &State, k: &Kit, popover_layers: &mut Vec<El>) -> E
         .label("Commit message")
         .placeholder("Update README.md")
         .width(None)
+        .invalid(form.message_error.is_some())
         .disabled(busy)
         .on_edit(|s: &mut State| {
             &mut s
@@ -4992,9 +5079,12 @@ fn repo_edit_discard_modal(s: &State, k: &Kit) -> El {
     )
 }
 
-fn repo_delete_sheet(s: &State, k: &Kit) -> El {
+/// The destructive branch/tag delete confirmation. It uses the headless alert dialog primitive so
+/// the right-side, full-height sheet geometry and existing keys stay intact; the styled
+/// `rune_kit::Dialog` builder always centres its layer.
+fn repo_delete_sheet(s: &State, k: &Kit) -> Vec<El> {
     let Some(form) = &s.repo_delete_form else {
-        return el();
+        return Vec::new();
     };
     let busy = form.busy;
     let kind = form.kind;
@@ -5056,10 +5146,19 @@ fn repo_delete_sheet(s: &State, k: &Kit) -> El {
         )
         .child(el().grow(1.0))
         .child(pr_action_writes(k, false));
-    let content = col()
-        .w_full()
+    let panel = col()
+        .w(400.0)
         .h_full()
+        .padding(20.0)
         .gap(12.0)
+        .fill(k.c.layer_01)
+        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_strong)
+        .box_shadow(rune::Shadow {
+            y: 0.0,
+            blur: 40.0,
+            color: Color::BLACK.alpha(0.32),
+            ..Default::default()
+        })
         .child(modal_header(
             k,
             kind.delete_action(),
@@ -5076,20 +5175,25 @@ fn repo_delete_sheet(s: &State, k: &Kit) -> El {
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .scroll_edge_fade(12.0)
+                .scroll_margin(12.0)
                 .child(body),
         )
         .child(actions);
-    sheet_frame(
-        k,
-        "repo-delete-modal",
-        "repo-delete-sheet",
-        kind.delete_action(),
-        400.0,
-        content,
-        |s: &mut State| {
+    let mut elements = Vec::new();
+    rune_kit::headless::Dialog::alert("repo-delete-modal")
+        .open(true)
+        .content_key("repo-delete-sheet")
+        .label(kind.delete_action())
+        .description(form.repo.name.clone())
+        .close_disabled(busy)
+        .scrim(el().fill(Color::BLACK.alpha(0.52)))
+        .layer_box(row().w_full().h_full().justify_end())
+        .content(panel)
+        .on_close(|s: &mut State| {
             s.close_repo_delete_form();
-        },
-    )
+        })
+        .build(&mut elements);
+    wrap_dialog_root("repo-delete-modal", elements)
 }
 
 fn reviewers_modal(s: &State, k: &Kit) -> El {
@@ -5428,6 +5532,7 @@ fn reviewers_modal(s: &State, k: &Kit) -> El {
         .h(modal_body_max_height(420.0))
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(12.0)
+        .scroll_margin(12.0)
         .key("pr-reviewers-body");
     let footer = row()
         .w_full()
@@ -5465,21 +5570,14 @@ fn reviewer_tone(reviewer: &crate::model::Reviewer) -> Tone {
     }
 }
 
-fn reject_pr_modal(s: &State, k: &Kit) -> El {
+fn reject_pr_modal(s: &State, k: &Kit) -> Vec<El> {
     let Some(pr) = &s.confirm_reject else {
-        return el();
+        return Vec::new();
     };
     let busy = s.vote_busy(pr);
     let content = col()
         .w_full()
         .gap(6.0)
-        .child(modal_header(
-            k,
-            "Reject this pull request?",
-            "",
-            "reject-pr-modal-close",
-            |s: &mut State| s.cancel_reject(),
-        ))
         .child(
             text(format!("#{} {}", pr.id, pr.title))
                 .font(k.ty.ui)
@@ -5489,7 +5587,8 @@ fn reject_pr_modal(s: &State, k: &Kit) -> El {
         .child(
             text("Your vote changes to Rejected. You can vote again later.")
                 .font(k.ty.ui)
-                .color(k.c.text_muted),
+                .color(k.c.text_muted)
+                .wrap(),
         )
         .child(
             row()
@@ -5516,9 +5615,18 @@ fn reject_pr_modal(s: &State, k: &Kit) -> El {
                         .build(k),
                 ),
         );
-    modal_frame(k, "reject-pr-modal", 500.0, content, |s: &mut State| {
-        s.cancel_reject()
-    })
+    let dialog = Dialog::alert("reject-pr-modal", "Reject this pull request?")
+        .open(true)
+        .content_key("reject-pr-modal")
+        .width(500.0)
+        .fit()
+        .body_padded(true)
+        .close_disabled(busy)
+        .close_label("Close")
+        .close_variant(IconButtonVariant::GhostMuted)
+        .on_close(|s: &mut State| s.cancel_reject())
+        .child(content);
+    native_dialog_elements(k, dialog)
 }
 
 fn jira_followup_status(issue: &crate::jira::JiraIssue) -> String {
@@ -5950,9 +6058,9 @@ fn jira_followup_section(
     block
 }
 
-fn complete_pr_modal(s: &State, k: &Kit) -> El {
+fn complete_pr_modal(s: &State, k: &Kit) -> Vec<El> {
     let Some(form) = &s.merge_form else {
-        return el();
+        return Vec::new();
     };
     let busy = form.busy;
     let force = form.bypass_policy;
@@ -5963,17 +6071,11 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
     } else {
         form.strategy
     };
-    let header = modal_header(
-        k,
-        if force {
-            "Force complete pull request"
-        } else {
-            "Complete pull request"
-        },
-        "",
-        "merge-pr-close",
-        |s: &mut State| s.cancel_merge(),
-    );
+    let title = if force {
+        "Force complete pull request"
+    } else {
+        "Complete pull request"
+    };
     let jira_visible = s.jira_followup_visible(pr);
     let mut content = col().w_full().gap(10.0);
 
@@ -6104,20 +6206,21 @@ fn complete_pr_modal(s: &State, k: &Kit) -> El {
         .child(el().grow(1.0))
         .child(pr_action_writes(k, form.jira_followup.wants_jira()));
 
-    let body = content
-        .max_h(modal_body_max_height(500.0))
-        .scroll(ScrollSpec::default())
-        .scroll_edge_fade(12.0);
-    let content = col()
-        .w_full()
-        .gap(12.0)
-        .child(header)
-        .child(body)
-        .child(actions);
-
-    modal_frame(k, "merge-pr-modal", 560.0, content, |s: &mut State| {
-        s.cancel_merge()
-    })
+    let dialog = Dialog::new("merge-pr-modal", title)
+        .open(true)
+        .content_key("merge-pr-modal")
+        .width(560.0)
+        .fit()
+        .body_padded(true)
+        .body_scrollable(true)
+        .body_scroll_edge_fade(12.0)
+        .close_disabled(busy)
+        .close_label("Close")
+        .close_variant(IconButtonVariant::GhostMuted)
+        .on_close(|s: &mut State| s.cancel_merge())
+        .child(content)
+        .footer(actions);
+    native_dialog_elements(k, dialog)
 }
 
 fn shortcut_group(k: &Kit, group: &super::ShortcutGroup) -> El {
@@ -6162,6 +6265,7 @@ fn shortcuts_modal(k: &Kit) -> El {
         .max_h(modal_body_max_height(440.0))
         .scroll(ScrollSpec::default())
         .scroll_edge_fade(16.0)
+        .scroll_margin(16.0)
         .scroll_bar_styled(
             rune_kit::ScrollBarStyle::from_kit(k)
                 .always_visible()
